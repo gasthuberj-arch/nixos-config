@@ -441,33 +441,9 @@ in {
   programs.mise = {
     enable = true;
     enableZshIntegration = true;
-    # Work repos set mise min_version 2026.10.21; nixpkgs (even master) is at
-    # 2026.10.17, and Nix builds disable `mise self-update`. The pin applies
-    # only while unstable is older, so a flake update that brings
-    # pkgs-unstable.mise >= the pin switches back to it automatically. The
-    # override block is then dead code and can be deleted.
-    # doCheck = false: the nixpkgs test skip-list is tuned to its own version.
-    package = let
-      pinned = "2026.11.9";
-    in
-      if lib.versionAtLeast pkgs-unstable.mise.version pinned
-      then pkgs-unstable.mise
-      else
-        pkgs-unstable.mise.overrideAttrs (finalAttrs: _: {
-          version = pinned;
-          src = pkgs.fetchFromGitHub {
-            owner = "jdx";
-            repo = "mise";
-            tag = "v${finalAttrs.version}";
-            hash = "sha256-5WULNOQYzTFqiY6rH6Dl/ySKj3+6NltxLR2Z7Tqpb0U=";
-          };
-          cargoDeps = pkgs-unstable.rustPlatform.fetchCargoVendor {
-            inherit (finalAttrs) src;
-            name = "mise-${finalAttrs.version}";
-            hash = "sha256-A9Wp+HhrEn8iBkgn6o9q9Tvv6feT/5xYoG+NblqNBkk=";
-          };
-          doCheck = false;
-        });
+    # Unstable, not stable: work repos set mise min_version, and Nix builds
+    # disable `mise self-update`, so the release channel's lag would block them.
+    package = pkgs-unstable.mise;
   };
 
   programs.atuin = {

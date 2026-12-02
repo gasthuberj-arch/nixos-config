@@ -260,11 +260,7 @@ in {
     inotify-tools # Phoenix live-reload file watching on Linux
     postgresql # psql client for local Phoenix/Ecto database work
 
-    # Rust tooling. rustup (NixOS-patched) instead of nixpkgs rustc/cargo so
-    # per-repo rust-toolchain.toml pins, extra targets, and components
-    # (clippy, rustfmt, rust-analyzer) work. Links via gcc above.
-    # One-time after switch: `rustup default stable`.
-    rustup
+    # Rust: deliberately no nixpkgs rustup here; mise owns it (programs.mise below).
 
     # Desktop / Hyprland utilities
     cliphist
@@ -444,6 +440,15 @@ in {
     # Unstable, not stable: work repos set mise min_version, and Nix builds
     # disable `mise self-update`, so the release channel's lag would block them.
     package = pkgs-unstable.mise;
+    # Rust via mise's upstream rustup (bootstrapped into ~/.cargo/bin), not
+    # nixpkgs rustup: that one patchelfs toolchains to /nix/store paths that
+    # ~/.rustup does not GC-root, so a flake update + GC breaks every toolchain.
+    # Unpatched toolchains run through nix-ld (dev-workstation.nix); keep it on.
+    # rust-analyzer must stay listed: without it the shim falls back to mise and loops.
+    globalConfig.tools.rust = {
+      version = "stable";
+      components = "clippy,rustfmt,rust-analyzer,rust-src";
+    };
   };
 
   programs.atuin = {

@@ -260,11 +260,7 @@ in {
     inotify-tools # Phoenix live-reload file watching on Linux
     postgresql # psql client for local Phoenix/Ecto database work
 
-    # Rust tooling. rustup (NixOS-patched) instead of nixpkgs rustc/cargo so
-    # per-repo rust-toolchain.toml pins, extra targets, and components
-    # (clippy, rustfmt, rust-analyzer) work. Links via gcc above.
-    # One-time after switch: `rustup default stable`.
-    rustup
+    # Rust: deliberately no nixpkgs rustup here; mise owns it (programs.mise below).
 
     # Desktop / Hyprland utilities
     cliphist
@@ -441,33 +437,18 @@ in {
   programs.mise = {
     enable = true;
     enableZshIntegration = true;
-    # Work repos set mise min_version 2026.10.21; nixpkgs (even master) is at
-    # 2026.10.17, and Nix builds disable `mise self-update`. The pin applies
-    # only while unstable is older, so a flake update that brings
-    # pkgs-unstable.mise >= the pin switches back to it automatically. The
-    # override block is then dead code and can be deleted.
-    # doCheck = false: the nixpkgs test skip-list is tuned to its own version.
-    package = let
-      pinned = "2026.11.9";
-    in
-      if lib.versionAtLeast pkgs-unstable.mise.version pinned
-      then pkgs-unstable.mise
-      else
-        pkgs-unstable.mise.overrideAttrs (finalAttrs: _: {
-          version = pinned;
-          src = pkgs.fetchFromGitHub {
-            owner = "jdx";
-            repo = "mise";
-            tag = "v${finalAttrs.version}";
-            hash = "sha256-5WULNOQYzTFqiY6rH6Dl/ySKj3+6NltxLR2Z7Tqpb0U=";
-          };
-          cargoDeps = pkgs-unstable.rustPlatform.fetchCargoVendor {
-            inherit (finalAttrs) src;
-            name = "mise-${finalAttrs.version}";
-            hash = "sha256-A9Wp+HhrEn8iBkgn6o9q9Tvv6feT/5xYoG+NblqNBkk=";
-          };
-          doCheck = false;
-        });
+    # Unstable, not stable: work repos set mise min_version, and Nix builds
+    # disable `mise self-update`, so the release channel's lag would block them.
+    package = pkgs-unstable.mise;
+    # Rust via mise's upstream rustup (bootstrapped into ~/.cargo/bin), not
+    # nixpkgs rustup: that one patchelfs toolchains to /nix/store paths that
+    # ~/.rustup does not GC-root, so a flake update + GC breaks every toolchain.
+    # Unpatched toolchains run through nix-ld (dev-workstation.nix); keep it on.
+    # rust-analyzer must stay listed: without it the shim falls back to mise and loops.
+    globalConfig.tools.rust = {
+      version = "stable";
+      components = "clippy,rustfmt,rust-analyzer,rust-src";
+    };
   };
 
   programs.atuin = {

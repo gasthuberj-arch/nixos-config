@@ -80,6 +80,25 @@
       };
     };
 
+    pkgs-unstable-aarch64 = import nixpkgs-unstable {
+      system = "aarch64-linux";
+      config = {
+        allowUnfree = true;
+        allowUnfreePredicate = _: true;
+      };
+    };
+
+    pkgs-aarch64-trt = import nixpkgs {
+      system = "aarch64-linux";
+      config = {
+        allowUnfree = true;
+        allowUnfreePredicate = _: true;
+        cudaCapabilities = ["8.7"];
+        permittedInsecurePackages = ["cuda12.6-tensorrt-10.7.0.23"];
+      };
+      overlays = [jetpack-nixos.overlays.default];
+    };
+
     # Ephemeral agent microVM in interactive sandbox mode (no job share, no network)
     agentSandbox = nixpkgs.lib.nixosSystem {
       inherit system;
@@ -98,17 +117,77 @@
           alejandra.enable = true;
           deadnix.enable = true;
           statix.enable = true;
+          shellcheck = {
+            enable = true;
+            excludes = ["^\\.agents/"];
+            args = ["--severity=warning"];
+          };
           gitleaks = {
             enable = true;
           };
+          no-device-allow-globs = {
+            enable = true;
+            name = "no-device-allow-globs";
+            description = "Disallow /dev/* globs in systemd DeviceAllow entries";
+            files = "\\.nix$";
+            entry = "${pkgs.writeShellScript "no-device-allow-globs" ''
+              set -euo pipefail
+              exec ${pkgs.gawk}/bin/awk '
+                /DeviceAllow[[:space:]]*=/ { in_da = 1 }
+                in_da && /\/dev\/[^"[:space:]]*\*/ {
+                  print FILENAME ":" FNR ": invalid glob in DeviceAllow= (use char-* classes or exact paths): " $0 > "/dev/stderr"
+                  bad = 1
+                }
+                in_da && /;/ { in_da = 0 }
+                END { exit bad }
+              ' "$@"
+            ''}";
+          };
         };
       };
+      edge-anonymizer = self.packages.${system}.edge-anonymizer;
     };
 
-    # Development shell with automated git hooks
-    devShells.${system}.default = pkgs.mkShell {
-      inherit (self.checks.${system}.pre-commit-check) shellHook;
-      buildInputs = self.checks.${system}.pre-commit-check.enabledPackages;
+    # Development shells
+    devShells.${system} = {
+      default = pkgs.mkShell {
+        inherit (self.checks.${system}.pre-commit-check) shellHook;
+        buildInputs = self.checks.${system}.pre-commit-check.enabledPackages;
+      };
+
+      edge-anonymizer = let
+        gstPackages = with pkgs.gst_all_1; [
+          gstreamer
+          gst-plugins-base
+          gst-plugins-good
+          gst-plugins-bad
+          gst-plugins-ugly
+          gst-rtsp-server
+        ];
+      in
+        pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [
+            rustc
+            cargo
+            clippy
+            rustfmt
+            pkg-config
+          ];
+          buildInputs =
+            [
+              pkgs.glib
+              pkgs.onnxruntime
+              pkgs.mosquitto
+              pkgs.ffmpeg
+              pkgs.mediamtx
+              pkgs.uv
+            ]
+            ++ gstPackages;
+          shellHook = ''
+            export ORT_DYLIB_PATH="${pkgs.onnxruntime}/lib/libonnxruntime.so"
+            export GST_PLUGIN_SYSTEM_PATH_1_0="${pkgs.lib.concatMapStringsSep ":" (p: "${pkgs.lib.getLib p}/lib/gstreamer-1.0") gstPackages}"
+          '';
+        };
     };
 
     # NixOS configurations
@@ -219,7 +298,8 @@
       orin-nx = nixpkgs.lib.nixosSystem {
         system = "aarch64-linux";
         specialArgs = {
-          inherit inputs pkgs-unstable;
+          inherit inputs;
+          pkgs-unstable = pkgs-unstable-aarch64;
         };
         modules = [
           sops-nix.nixosModules.sops
@@ -243,9 +323,18 @@
       antigravity = pkgs.callPackage ./pkgs/antigravity.nix {};
       agy = self.packages.x86_64-linux.antigravity;
       google-colab-cli = pkgs.callPackage ./pkgs/google-colab-cli.nix {};
+      edge-anonymizer = pkgs.callPackage ./pkgs/edge-anonymizer {};
       agent-vm-sandbox = pkgs.callPackage ./pkgs/agent-vm-launcher.nix {
         name = "agent-vm-sandbox";
         vm = agentSandbox;
+      };
+    };
+
+    packages.aarch64-linux = {
+      edge-anonymizer = pkgs-aarch64-trt.callPackage ./pkgs/edge-anonymizer {
+        backend = "tensorrt";
+        cudaPackages = pkgs-aarch64-trt.nvidia-jetpack6.cudaPackages;
+        nvidiaJetpack = pkgs-aarch64-trt.nvidia-jetpack6;
       };
     };
   };

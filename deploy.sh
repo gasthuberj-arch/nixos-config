@@ -14,7 +14,7 @@ DEFAULT_IP=""
 case "$HOST" in
   homelab) DEFAULT_IP="100.98.72.36" ;;
   rpi5)    DEFAULT_IP="192.168.1.128" ;;
-  orin)    DEFAULT_IP="orin.lan" ;;
+  orin-nx) DEFAULT_IP="192.168.178.72" ;;
   *)       DEFAULT_IP="${HOST}.lan" ;;
 esac
 
@@ -37,8 +37,9 @@ Usage: $0 [HOST] [OPTIONS]
 Deploy NixOS configuration to any host in the flake.
 
 Hosts:
-    homelab (default)       x86_64 homelab server (default IP: 192.168.1.101)
-    rpi5                    Raspberry Pi 5 node (default: rpi5.lan)
+    homelab (default)       x86_64 homelab server (default IP: 100.98.72.36)
+    rpi5                    Raspberry Pi 5 node (default: 192.168.1.128)
+    orin-nx                 NVIDIA Jetson Orin NX node (default: 192.168.178.72)
     <any-flake-host>        Any host defined in nixosConfigurations.<host>
 
 Options:
@@ -54,7 +55,7 @@ Options:
 Examples:
     $0                      # Deploy homelab
     $0 rpi5                 # Deploy rpi5
-    $0 homelab --ip 192.168.1.101
+    $0 homelab --ip 100.98.72.36
     $0 rpi5 --test
 EOF
 }

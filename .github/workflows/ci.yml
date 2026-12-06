@@ -28,8 +28,11 @@ jobs:
       - name: FlakeHub Nix Cache
         uses: DeterminateSystems/flakehub-cache-action@v1
 
-      - name: Run pre-commit checks (Alejandra, Gitleaks, Statix, Deadnix)
+      - name: Run pre-commit checks (Alejandra, Gitleaks, Statix, Deadnix, Shellcheck)
         run: nix build .#checks.x86_64-linux.pre-commit-check
 
       - name: Verify Flake Evaluation
-        run: nix flake check --no-build
+        run: nix flake check --no-build --all-systems
+
+      - name: Build and test edge-anonymizer (x86_64-linux)
+        run: nix build .#edge-anonymizer --no-link

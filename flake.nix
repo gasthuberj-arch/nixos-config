@@ -48,6 +48,13 @@
       url = "github:microvm-nix/microvm.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    edge-anonymizer = {
+      url = "github:gasthuberj-arch/edge-anonymizer";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.jetpack-nixos.follows = "jetpack-nixos";
+      inputs.git-hooks.follows = "git-hooks";
+    };
   };
 
   outputs = {
@@ -59,6 +66,7 @@
     sops-nix,
     git-hooks,
     jetpack-nixos,
+    edge-anonymizer,
     ...
   } @ inputs: let
     system = "x86_64-linux";
@@ -86,17 +94,6 @@
         allowUnfree = true;
         allowUnfreePredicate = _: true;
       };
-    };
-
-    pkgs-aarch64-trt = import nixpkgs {
-      system = "aarch64-linux";
-      config = {
-        allowUnfree = true;
-        allowUnfreePredicate = _: true;
-        cudaCapabilities = ["8.7"];
-        permittedInsecurePackages = ["cuda12.6-tensorrt-10.7.0.23"];
-      };
-      overlays = [jetpack-nixos.overlays.default];
     };
 
     # Ephemeral agent microVM in interactive sandbox mode (no job share, no network)
@@ -163,39 +160,7 @@
         buildInputs = self.checks.${system}.pre-commit-check.enabledPackages;
       };
 
-      edge-anonymizer = let
-        gstPackages = with pkgs.gst_all_1; [
-          gstreamer
-          gst-plugins-base
-          gst-plugins-good
-          gst-plugins-bad
-          gst-plugins-ugly
-          gst-rtsp-server
-        ];
-      in
-        pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [
-            rustc
-            cargo
-            clippy
-            rustfmt
-            pkg-config
-          ];
-          buildInputs =
-            [
-              pkgs.glib
-              pkgs.onnxruntime
-              pkgs.mosquitto
-              pkgs.ffmpeg
-              pkgs.mediamtx
-              pkgs.uv
-            ]
-            ++ gstPackages;
-          shellHook = ''
-            export ORT_DYLIB_PATH="${pkgs.onnxruntime}/lib/libonnxruntime.so"
-            export GST_PLUGIN_SYSTEM_PATH_1_0="${pkgs.lib.concatMapStringsSep ":" (p: "${pkgs.lib.getLib p}/lib/gstreamer-1.0") gstPackages}"
-          '';
-        };
+      edge-anonymizer = edge-anonymizer.devShells.${system}.default;
     };
 
     # NixOS configurations
@@ -331,8 +296,9 @@
       antigravity = pkgs.callPackage ./pkgs/antigravity.nix {};
       agy = self.packages.x86_64-linux.antigravity;
       google-colab-cli = pkgs.callPackage ./pkgs/google-colab-cli.nix {};
-      edge-anonymizer = pkgs.callPackage ./pkgs/edge-anonymizer {};
-      edge-anonymizer-models = pkgs.callPackage ./pkgs/edge-anonymizer/models.nix {};
+      edge-anonymizer = edge-anonymizer.packages.${system}.edge-anonymizer;
+      edge-anonymizer-models = edge-anonymizer.packages.${system}.models;
+      edge-anonymizer-dashboard = edge-anonymizer.packages.${system}.dashboard;
       agent-vm-sandbox = pkgs.callPackage ./pkgs/agent-vm-launcher.nix {
         name = "agent-vm-sandbox";
         vm = agentSandbox;
@@ -340,12 +306,8 @@
     };
 
     packages.aarch64-linux = {
-      edge-anonymizer = pkgs-aarch64-trt.callPackage ./pkgs/edge-anonymizer {
-        backend = "tensorrt";
-        cudaPackages = pkgs-aarch64-trt.nvidia-jetpack6.cudaPackages;
-        nvidiaJetpack = pkgs-aarch64-trt.nvidia-jetpack6;
-      };
-      edge-anonymizer-models = pkgs-aarch64-trt.callPackage ./pkgs/edge-anonymizer/models.nix {};
+      edge-anonymizer = edge-anonymizer.packages.aarch64-linux.edge-anonymizer;
+      edge-anonymizer-models = edge-anonymizer.packages.aarch64-linux.models;
     };
   };
 }

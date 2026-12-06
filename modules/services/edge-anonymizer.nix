@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  self,
   mkHardenedService,
   mkHardeningOptions,
   ...
@@ -23,6 +24,8 @@
       (toString cfg.fps)
       "--backend"
       cfg.backend
+      "--postproc"
+      cfg.postproc
       "--models-dir"
       "${cfg.modelsDir}"
       "--trt-cache-dir"
@@ -103,8 +106,8 @@ in {
 
     modelsDir = lib.mkOption {
       type = lib.types.path;
-      default = pkgs.callPackage ../../pkgs/edge-anonymizer/models.nix {};
-      defaultText = lib.literalExpression "pkgs.callPackage ../../pkgs/edge-anonymizer/models.nix {}";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.edge-anonymizer-models;
+      defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.edge-anonymizer-models";
       description = "Directory containing yolov8n-seg.onnx and yolov8n-pose.onnx.";
     };
 
@@ -154,6 +157,12 @@ in {
       type = lib.types.enum ["tensorrt" "cpu" "mock"];
       default = "tensorrt";
       description = "Inference backend.";
+    };
+
+    postproc = lib.mkOption {
+      type = lib.types.enum ["auto" "cpu-simd" "cuda" "cpu-scalar"];
+      default = "cpu-simd";
+      description = "Preprocessing, mask synthesis/dilation, and pixel wipe backend.";
     };
 
     decoder = lib.mkOption {

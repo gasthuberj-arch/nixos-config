@@ -61,6 +61,32 @@
         "type": "github"
       }
     },
+    "edge-anonymizer": {
+      "inputs": {
+        "git-hooks": [
+          "git-hooks"
+        ],
+        "jetpack-nixos": [
+          "jetpack-nixos"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796567396,
+        "narHash": "sha256-S7HVEffQ8TpYzKAH0gRpf80L446tYKn9OqODdPhhBOU=",
+        "owner": "gasthuberj-arch",
+        "repo": "edge-anonymizer",
+        "rev": "f90cc53c41a5c98e14e4c2588ccf551db347d901",
+        "type": "github"
+      },
+      "original": {
+        "owner": "gasthuberj-arch",
+        "repo": "edge-anonymizer",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -331,6 +357,7 @@
     "root": {
       "inputs": {
         "disko": "disko",
+        "edge-anonymizer": "edge-anonymizer",
         "git-hooks": "git-hooks",
         "home-manager": "home-manager",
         "impermanence": "impermanence",

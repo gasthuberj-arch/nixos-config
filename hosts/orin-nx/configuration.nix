@@ -154,9 +154,11 @@ in {
   homelab.services.edgeAnonymizer = {
     enable = true;
     package = self.packages.aarch64-linux.edge-anonymizer;
+    modelsDir = self.packages.aarch64-linux.edge-anonymizer-models;
     source = "usb";
     device = "/dev/v4l/by-id/usb-046d_Logitech_Webcam_C925e_AEA6BB7F-video-index0";
     backend = "tensorrt";
+    postproc = "cpu-simd";
     decoder = "nvdec";
     encoder = "nvenc";
     width = 1920;

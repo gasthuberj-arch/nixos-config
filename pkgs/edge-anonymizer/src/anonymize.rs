@@ -184,6 +184,9 @@ pub struct SubjectTelemetry {
 pub struct TelemetryFrame {
     pub frame_id: u64,
     pub timestamp_ns: u64,
+    pub infer_ms: u64,
+    pub total_ms: u64,
+    pub masked_pixels: usize,
     pub subject_count: usize,
     pub subjects: Vec<SubjectTelemetry>,
 }
@@ -213,23 +216,34 @@ pub fn letterbox_preprocess(frame: &RawFrame) -> InputTensor {
     let src = frame.data.as_slice();
     let expected_src_len = (frame.width * frame.height * 3) as usize;
     if src.len() >= expected_src_len && frame.width > 0 && frame.height > 0 {
+        let inv_255 = 1.0f32 / 255.0;
+        let x_lut: Vec<usize> = (0..new_w)
+            .map(|dx| {
+                let sx = (((dx as f32 + 0.5) / scale) - 0.5)
+                    .round()
+                    .clamp(0.0, (src_w - 1) as f32) as usize;
+                sx * 3
+            })
+            .collect();
+
         for dy in 0..new_h {
             let sy = (((dy as f32 + 0.5) / scale) - 0.5)
                 .round()
                 .clamp(0.0, (src_h - 1) as f32) as usize;
-            let out_y = (dy + pad_y) as usize;
-            let out_row = out_y * dst_w as usize;
-            let src_row = sy * src_w as usize;
+            let out_row = (dy + pad_y) as usize * dst_w as usize + pad_x as usize;
+            let src_row = sy * src_w as usize * 3;
 
-            for dx in 0..new_w {
-                let sx = (((dx as f32 + 0.5) / scale) - 0.5)
-                    .round()
-                    .clamp(0.0, (src_w - 1) as f32) as usize;
-                let s_idx = (src_row + sx) * 3;
-                let d_idx = out_row + (dx + pad_x) as usize;
-                tensor[d_idx] = src[s_idx] as f32 * (1.0 / 255.0);
-                tensor[plane_len + d_idx] = src[s_idx + 1] as f32 * (1.0 / 255.0);
-                tensor[2 * plane_len + d_idx] = src[s_idx + 2] as f32 * (1.0 / 255.0);
+            let (r_plane, rest) = tensor.split_at_mut(plane_len);
+            let (g_plane, b_plane) = rest.split_at_mut(plane_len);
+            let r_dst = &mut r_plane[out_row..out_row + new_w as usize];
+            let g_dst = &mut g_plane[out_row..out_row + new_w as usize];
+            let b_dst = &mut b_plane[out_row..out_row + new_w as usize];
+            let src_slice = &src[src_row..src_row + src_w as usize * 3];
+
+            for (dx, &sx3) in x_lut.iter().enumerate() {
+                r_dst[dx] = src_slice[sx3] as f32 * inv_255;
+                g_dst[dx] = src_slice[sx3 + 1] as f32 * inv_255;
+                b_dst[dx] = src_slice[sx3 + 2] as f32 * inv_255;
             }
         }
     }
@@ -500,9 +514,12 @@ pub fn dilate_mask(mask: &[u8], width: u32, height: u32, radius: u32) -> Vec<u8>
     let r = radius as usize;
     let mut horiz = vec![0u8; w * h];
 
-    // Horizontal 1D dilation via sliding foreground count.
+    // Horizontal 1D dilation via sliding foreground count, skipping empty rows.
     for y in 0..h {
         let row = y * w;
+        if !mask[row..row + w].iter().any(|&v| v != 0) {
+            continue;
+        }
         let mut count = 0usize;
         let init_end = r.min(w - 1);
         for x in 0..=init_end {
@@ -523,30 +540,84 @@ pub fn dilate_mask(mask: &[u8], width: u32, height: u32, radius: u32) -> Vec<u8>
         }
     }
 
-    // Vertical 1D dilation over `horiz`.
+    // Row-major vertical 1D dilation over `horiz` for sequential cache access.
     let mut out = vec![0u8; w * h];
-    for x in 0..w {
-        let mut count = 0usize;
-        let init_end = r.min(h - 1);
-        for y in 0..=init_end {
-            if horiz[y * w + x] != 0 {
-                count += 1;
+    let mut col_counts = vec![0usize; w];
+    let init_end = r.min(h - 1);
+    for y in 0..=init_end {
+        let h_row = &horiz[y * w..(y + 1) * w];
+        for (c, &v) in col_counts.iter_mut().zip(h_row) {
+            if v != 0 {
+                *c += 1;
             }
         }
-        for y in 0..h {
-            if y > r && horiz[(y - r - 1) * w + x] != 0 {
-                count -= 1;
+    }
+    for y in 0..h {
+        if y > r {
+            let sub_row = &horiz[(y - r - 1) * w..(y - r) * w];
+            for (c, &v) in col_counts.iter_mut().zip(sub_row) {
+                if v != 0 {
+                    *c -= 1;
+                }
             }
-            if y + r < h && y > 0 && horiz[(y + r) * w + x] != 0 {
-                count += 1;
+        }
+        if y > 0 && y + r < h {
+            let add_row = &horiz[(y + r) * w..(y + r + 1) * w];
+            for (c, &v) in col_counts.iter_mut().zip(add_row) {
+                if v != 0 {
+                    *c += 1;
+                }
             }
-            if count > 0 {
-                out[y * w + x] = 1;
+        }
+        let out_row = &mut out[y * w..(y + 1) * w];
+        for (dst, &c) in out_row.iter_mut().zip(&col_counts) {
+            if c > 0 {
+                *dst = 1;
             }
         }
     }
 
     out
+}
+
+/// Covers missed segmentation instances with the pose detection bounding box so no
+/// detected subject can pass through unmasked (strict fail-closed anonymization).
+pub fn apply_pose_bbox_fallback(mask: &mut [u8], poses: &[PoseDetection], tensor: &InputTensor) {
+    let w = tensor.src_width as usize;
+    let h = tensor.src_height as usize;
+    if mask.len() < w * h || w == 0 || h == 0 {
+        return;
+    }
+
+    for pose in poses {
+        let bx1 = model_to_source_x(pose.bbox.x1, tensor.pad_x, tensor.scale, tensor.src_width)
+            .floor() as usize;
+        let by1 = model_to_source_y(pose.bbox.y1, tensor.pad_y, tensor.scale, tensor.src_height)
+            .floor() as usize;
+        let bx2 = model_to_source_x(pose.bbox.x2, tensor.pad_x, tensor.scale, tensor.src_width)
+            .ceil() as usize;
+        let by2 = model_to_source_y(pose.bbox.y2, tensor.pad_y, tensor.scale, tensor.src_height)
+            .ceil() as usize;
+
+        let bx2 = bx2.min(w);
+        let by2 = by2.min(h);
+        if bx1 >= bx2 || by1 >= by2 {
+            continue;
+        }
+
+        let area = (bx2 - bx1) * (by2 - by1);
+        let mut covered = 0usize;
+        for sy in by1..by2 {
+            let row = &mask[sy * w + bx1..sy * w + bx2];
+            covered += row.iter().filter(|&&v| v != 0).count();
+        }
+
+        if covered * 10 < area {
+            for sy in by1..by2 {
+                mask[sy * w + bx1..sy * w + bx2].fill(1);
+            }
+        }
+    }
 }
 
 /// Overwrites every foreground pixel in-place in volatile RAM with `(128, 128, 128)`.
@@ -608,6 +679,9 @@ pub fn build_telemetry(
     TelemetryFrame {
         frame_id,
         timestamp_ns,
+        infer_ms: 0,
+        total_ms: 0,
+        masked_pixels: 0,
         subject_count: subjects.len(),
         subjects,
     }
@@ -753,16 +827,27 @@ pub fn process_frame(
 
     let seg_candidates =
         decode_seg_candidates(&outputs.seg_boxes, cfg.conf_threshold, cfg.iou_threshold);
-    let raw_mask =
-        synthesize_person_mask(&seg_candidates, &outputs.seg_protos, &tensor, cfg.mask_threshold);
-    let dilated = dilate_mask(&raw_mask, raw.width, raw.height, cfg.mask_dilation_px);
-    let masked_pixels = dilated.iter().filter(|&&v| v != 0).count();
-
-    // Overwrite all human pixels in-place inside volatile RAM before cloning out.
-    apply_mask_inplace(&mut raw, &dilated);
-
     let pose_detections =
         decode_pose_detections(&outputs.pose_boxes, cfg.conf_threshold, cfg.iou_threshold);
+
+    let masked_pixels = if seg_candidates.is_empty() && pose_detections.is_empty() {
+        0
+    } else {
+        let mut raw_mask = synthesize_person_mask(
+            &seg_candidates,
+            &outputs.seg_protos,
+            &tensor,
+            cfg.mask_threshold,
+        );
+        apply_pose_bbox_fallback(&mut raw_mask, &pose_detections, &tensor);
+        let dilated = dilate_mask(&raw_mask, raw.width, raw.height, cfg.mask_dilation_px);
+        let count = dilated.iter().filter(|&&v| v != 0).count();
+
+        // Overwrite all human pixels in-place inside volatile RAM before cloning out.
+        apply_mask_inplace(&mut raw, &dilated);
+        count
+    };
+
     if tracing::enabled!(tracing::Level::DEBUG) {
         let max_seg_conf = max_row_confidence(&outputs.seg_boxes, 4);
         let max_pose_conf = max_row_confidence(&outputs.pose_boxes, 4);
@@ -777,7 +862,9 @@ pub fn process_frame(
             "Frame detection debug"
         );
     }
-    let telemetry = build_telemetry(raw.frame_id, raw.timestamp_ns, &pose_detections, &tensor);
+    let mut telemetry = build_telemetry(raw.frame_id, raw.timestamp_ns, &pose_detections, &tensor);
+    telemetry.infer_ms = infer_ms;
+    telemetry.masked_pixels = masked_pixels;
 
     let mut anonymized_buf = raw.data.as_slice().to_vec();
     let width = raw.width;
@@ -791,6 +878,7 @@ pub fn process_frame(
 
     draw_skeleton_overlay(&mut anonymized_buf, width, height, &telemetry, 0.25);
     let total_ms = total_started.elapsed().as_millis() as u64;
+    telemetry.total_ms = total_ms;
 
     Some(ProcessOutcome {
         anonymized: AnonymizedFrame {
@@ -1012,6 +1100,9 @@ mod tests {
         assert!(outcome.masked_pixels > 1000);
         assert_eq!(telem.frame_id, 7);
         assert_eq!(telem.timestamp_ns, 123_456);
+        assert_eq!(telem.infer_ms, outcome.infer_ms);
+        assert_eq!(telem.total_ms, outcome.total_ms);
+        assert_eq!(telem.masked_pixels, outcome.masked_pixels);
         assert_eq!(telem.subject_count, 1);
         assert_eq!(telem.subjects[0].subject_index, 0);
         assert_eq!(telem.subjects[0].upper_body.len(), UPPER_BODY_KEYPOINTS);
@@ -1041,5 +1132,273 @@ mod tests {
             fail: false,
         };
         assert!(process_frame(make_raw(), &mut slow_backend, &cfg).is_none());
+    }
+
+    #[test]
+    fn dilate_mask_handles_edge_radii_and_multicell_patterns() {
+        let w = 11u32;
+        let h = 7u32;
+        let mut mask = vec![0u8; (w * h) as usize];
+        mask[0] = 1;
+        mask[3 * w as usize + 5] = 1;
+        mask[6 * w as usize + 10] = 1;
+
+        assert_eq!(dilate_mask(&mask, w, h, 0), mask);
+
+        let full = dilate_mask(&mask, w, h, 20);
+        assert!(full.iter().all(|&v| v == 1));
+
+        // Reference brute-force square dilation check for parity with row-major sliding pass.
+        let r = 2usize;
+        let dilated = dilate_mask(&mask, w, h, r as u32);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let mut expected = 0u8;
+                let y0 = y.saturating_sub(r);
+                let y1 = (y + r).min(h as usize - 1);
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r).min(w as usize - 1);
+                'outer: for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        if mask[yy * w as usize + xx] != 0 {
+                            expected = 1;
+                            break 'outer;
+                        }
+                    }
+                }
+                assert_eq!(
+                    dilated[y * w as usize + x],
+                    expected,
+                    "mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    struct PoseOnlyBackend;
+
+    impl InferenceBackend for PoseOnlyBackend {
+        fn infer(&mut self, _input: &InputTensor) -> Result<RawOutputs> {
+            let seg_boxes = vec![0.0f32; (4 + NUM_COCO_CLASSES + NUM_MASK_PROTOS) * NUM_ANCHORS];
+            let seg_protos = vec![-10.0f32; NUM_MASK_PROTOS * PROTO_SIZE * PROTO_SIZE];
+            let mut pose_boxes = vec![0.0f32; (5 + NUM_KEYPOINTS * 3) * NUM_ANCHORS];
+
+            pose_boxes[0] = 320.0;
+            pose_boxes[NUM_ANCHORS] = 320.0;
+            pose_boxes[2 * NUM_ANCHORS] = 160.0;
+            pose_boxes[3 * NUM_ANCHORS] = 240.0;
+            pose_boxes[4 * NUM_ANCHORS] = 0.90;
+            for k in 0..NUM_KEYPOINTS {
+                let base = (5 + k * 3) * NUM_ANCHORS;
+                pose_boxes[base] = 320.0;
+                pose_boxes[base + NUM_ANCHORS] = 320.0;
+                pose_boxes[base + 2 * NUM_ANCHORS] = 0.90;
+            }
+
+            Ok(RawOutputs {
+                seg_boxes,
+                seg_protos,
+                pose_boxes,
+            })
+        }
+    }
+
+    #[test]
+    fn pose_bbox_fallback_masks_subject_when_seg_misses() {
+        let w = 640u32;
+        let h = 480u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for (i, b) in rgb.iter_mut().enumerate() {
+            *b = ((i * 19 + 7) % 251) as u8;
+        }
+        let mut raw = RawFrame::new(w, h, 2, 200, rgb);
+        let tensor = letterbox_preprocess(&raw);
+        let mut backend = PoseOnlyBackend;
+        let out = backend.infer(&tensor).unwrap();
+
+        let pose_detections = decode_pose_detections(&out.pose_boxes, 0.35, 0.45);
+        assert_eq!(pose_detections.len(), 1);
+
+        let mut mask = vec![0u8; (w * h) as usize];
+        apply_pose_bbox_fallback(&mut mask, &pose_detections, &tensor);
+        apply_mask_inplace(&mut raw, &mask);
+
+        // Pose box in 640x640 (pad_y = 80, scale = 1.0): x=[240..400], y=[200..440] -> src y=[120..360]
+        let mut inside_count = 0usize;
+        for sy in 120..360 {
+            for sx in 240..400 {
+                inside_count += 1;
+                let idx = (sy * w as usize + sx) * 3;
+                assert_eq!(&raw.data[idx..idx + 3], &ANON_RGB);
+            }
+        }
+        assert!(inside_count > 10_000);
+
+        // Also check full process_frame reports non-zero masked_pixels when seg misses
+        let raw_full = RawFrame::new(w, h, 3, 300, vec![42u8; (w * h * 3) as usize]);
+        let cfg = AnonymizeConfig {
+            max_inference_ms: 500,
+            ..Default::default()
+        };
+        let outcome = process_frame(raw_full, &mut backend, &cfg).expect("frame processed");
+        assert!(outcome.masked_pixels >= inside_count);
+        assert_eq!(outcome.telemetry.subject_count, 1);
+    }
+
+    #[test]
+    fn pose_bbox_fallback_preserves_tight_seg_mask_when_seg_present() {
+        let w = 640u32;
+        let h = 480u32;
+        let raw = RawFrame::new(w, h, 4, 400, vec![50u8; (w * h * 3) as usize]);
+        let tensor = letterbox_preprocess(&raw);
+
+        let poses = vec![PoseDetection {
+            bbox: BBox {
+                x1: 220.0,
+                y1: 200.0,
+                x2: 420.0,
+                y2: 440.0,
+                confidence: 0.9,
+            },
+            keypoints_model: [(320.0, 320.0, 0.9); NUM_KEYPOINTS],
+        }];
+
+        // Mark inner half of the bbox (>10% area) as already segmented
+        let mut mask = vec![0u8; (w * h) as usize];
+        for sy in 160..320 {
+            for sx in 260..380 {
+                mask[sy * w as usize + sx] = 1;
+            }
+        }
+
+        apply_pose_bbox_fallback(&mut mask, &poses, &tensor);
+
+        // Corner pixel inside pose bbox [220..420, 120..360] outside seg silhouette stays 0
+        assert_eq!(mask[125 * w as usize + 225], 0);
+        assert_eq!(mask[200 * w as usize + 300], 1);
+    }
+
+    struct EmptyBackend;
+
+    impl InferenceBackend for EmptyBackend {
+        fn infer(&mut self, _input: &InputTensor) -> Result<RawOutputs> {
+            Ok(RawOutputs {
+                seg_boxes: vec![0.0f32; (4 + NUM_COCO_CLASSES + NUM_MASK_PROTOS) * NUM_ANCHORS],
+                seg_protos: vec![0.0f32; NUM_MASK_PROTOS * PROTO_SIZE * PROTO_SIZE],
+                pose_boxes: vec![0.0f32; (5 + NUM_KEYPOINTS * 3) * NUM_ANCHORS],
+            })
+        }
+    }
+
+    #[test]
+    fn empty_detections_fast_path_preserves_frame() {
+        let w = 320u32;
+        let h = 240u32;
+        let rgb: Vec<u8> = (0..(w * h * 3) as usize)
+            .map(|i| ((i * 13 + 5) % 256) as u8)
+            .collect();
+        let expected_rgb = rgb.clone();
+
+        let raw = RawFrame::new(w, h, 8, 800, rgb);
+        let mut backend = EmptyBackend;
+        let cfg = AnonymizeConfig {
+            max_inference_ms: 500,
+            ..Default::default()
+        };
+
+        let outcome = process_frame(raw, &mut backend, &cfg).expect("empty frame processed");
+        assert_eq!(outcome.masked_pixels, 0);
+        assert_eq!(outcome.telemetry.subject_count, 0);
+        assert_eq!(outcome.anonymized.data, expected_rgb);
+    }
+
+    #[test]
+    #[ignore = "throughput microbenchmark; run manually in --release with -- --ignored --nocapture"]
+    fn bench_1080p_high_mask_coverage() {
+        struct HighCoverageBackend {
+            outputs: RawOutputs,
+        }
+
+        impl InferenceBackend for HighCoverageBackend {
+            fn infer(&mut self, _input: &InputTensor) -> Result<RawOutputs> {
+                Ok(RawOutputs {
+                    seg_boxes: self.outputs.seg_boxes.clone(),
+                    seg_protos: self.outputs.seg_protos.clone(),
+                    pose_boxes: self.outputs.pose_boxes.clone(),
+                })
+            }
+        }
+
+        const NUM_ANCHORS: usize = 8400;
+        const PROTO_SIZE: usize = 160;
+
+        let mut seg_boxes = vec![0.0_f32; 116 * NUM_ANCHORS];
+        // Large centered person covering ~50% of the 1920x1080 active region in 640x640 letterbox.
+        seg_boxes[0] = 320.0; // cx
+        seg_boxes[NUM_ANCHORS] = 320.0; // cy
+        seg_boxes[2 * NUM_ANCHORS] = 480.0; // w
+        seg_boxes[3 * NUM_ANCHORS] = 360.0; // h
+        seg_boxes[4 * NUM_ANCHORS] = 0.95; // person score (class 0)
+        seg_boxes[84 * NUM_ANCHORS] = 10.0; // proto channel 0 coeff
+
+        let mut seg_protos = vec![0.0_f32; 32 * PROTO_SIZE * PROTO_SIZE];
+        // Activate channel 0 across ~50% of the active frame area (x in 40..120, y in 35..125).
+        for py in 35..125 {
+            for px in 40..120 {
+                seg_protos[py * PROTO_SIZE + px] = 10.0;
+            }
+        }
+
+        let mut pose_boxes = vec![0.0_f32; 56 * NUM_ANCHORS];
+        pose_boxes[0] = 320.0;
+        pose_boxes[NUM_ANCHORS] = 320.0;
+        pose_boxes[2 * NUM_ANCHORS] = 480.0;
+        pose_boxes[3 * NUM_ANCHORS] = 360.0;
+        pose_boxes[4 * NUM_ANCHORS] = 0.95;
+        for kp in 0..17 {
+            let base = (5 + kp * 3) * NUM_ANCHORS;
+            pose_boxes[base] = 240.0 + (kp as f32) * 10.0;
+            pose_boxes[base + NUM_ANCHORS] = 200.0 + (kp as f32) * 12.0;
+            pose_boxes[base + 2 * NUM_ANCHORS] = 0.95;
+        }
+
+        let mut backend = HighCoverageBackend {
+            outputs: RawOutputs {
+                seg_boxes,
+                seg_protos,
+                pose_boxes,
+            },
+        };
+        let cfg = AnonymizeConfig::default();
+
+        // 1 warmup + 10 timed iterations to avoid cold-cache skew.
+        let mut total_ms_samples = Vec::with_capacity(10);
+        let mut last_masked_pixels = 0_usize;
+        for iter in 0..11_u64 {
+            let raw = RawFrame::new(1920, 1080, iter, iter * 33_333_333, vec![128_u8; 1920 * 1080 * 3]);
+            let t0 = std::time::Instant::now();
+            let outcome = process_frame(raw, &mut backend, &cfg).expect("1080p frame processed");
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(outcome.telemetry.subject_count, 1);
+            assert!(
+                outcome.masked_pixels > 700_000,
+                "expected >700k masked pixels (~50% of 1080p), got {}",
+                outcome.masked_pixels
+            );
+            last_masked_pixels = outcome.masked_pixels;
+            if iter > 0 {
+                total_ms_samples.push(elapsed_ms);
+            }
+        }
+
+        let avg_total_ms =
+            total_ms_samples.iter().sum::<f64>() / (total_ms_samples.len() as f64);
+        let max_total_ms = total_ms_samples
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        println!(
+            "bench_1080p_high_mask_coverage: avg_total_ms={avg_total_ms:.2} max_total_ms={max_total_ms:.2} masked_pixels={last_masked_pixels}"
+        );
     }
 }

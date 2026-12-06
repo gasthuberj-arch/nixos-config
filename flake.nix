@@ -143,6 +143,14 @@
               ' "$@"
             ''}";
           };
+          ruff = {
+            enable = true;
+            name = "ruff";
+            description = "Lint Python scripts with ruff";
+            files = "\\.py$";
+            excludes = ["^\\.agents/"];
+            entry = "${pkgs.ruff}/bin/ruff check";
+          };
         };
       };
       edge-anonymizer = self.packages.${system}.edge-anonymizer;
@@ -298,7 +306,7 @@
       orin-nx = nixpkgs.lib.nixosSystem {
         system = "aarch64-linux";
         specialArgs = {
-          inherit inputs;
+          inherit inputs self;
           pkgs-unstable = pkgs-unstable-aarch64;
         };
         modules = [
@@ -324,6 +332,7 @@
       agy = self.packages.x86_64-linux.antigravity;
       google-colab-cli = pkgs.callPackage ./pkgs/google-colab-cli.nix {};
       edge-anonymizer = pkgs.callPackage ./pkgs/edge-anonymizer {};
+      edge-anonymizer-models = pkgs.callPackage ./pkgs/edge-anonymizer/models.nix {};
       agent-vm-sandbox = pkgs.callPackage ./pkgs/agent-vm-launcher.nix {
         name = "agent-vm-sandbox";
         vm = agentSandbox;
@@ -336,6 +345,7 @@
         cudaPackages = pkgs-aarch64-trt.nvidia-jetpack6.cudaPackages;
         nvidiaJetpack = pkgs-aarch64-trt.nvidia-jetpack6;
       };
+      edge-anonymizer-models = pkgs-aarch64-trt.callPackage ./pkgs/edge-anonymizer/models.nix {};
     };
   };
 }

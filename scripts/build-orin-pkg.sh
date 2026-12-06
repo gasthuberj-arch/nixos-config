@@ -81,3 +81,9 @@ rsync -az --delete \
 echo "[3/3] Building natively on ${ORIN_HOST} -> ${OUT_LINK}..."
 ssh -o BatchMode=yes "${ORIN_HOST}" \
   "nix build --accept-flake-config 'path:${STAGE_DIR}#${ATTR}' --out-link '${OUT_LINK}'"
+
+if [[ "${ATTR}" == "edge-anonymizer" ]]; then
+  echo "[4/4] Verifying ${ATTR} --check-env in clean environment on ${ORIN_HOST}..."
+  ssh -o BatchMode=yes "${ORIN_HOST}" \
+    "env -i '${OUT_LINK}/bin/edge-anonymizer' --check-env"
+fi

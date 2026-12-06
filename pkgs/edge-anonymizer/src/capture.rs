@@ -50,6 +50,26 @@ impl Drop for CaptureHandle {
     }
 }
 
+fn wipe_buffer_inplace(buf: &mut gst::Buffer) -> bool {
+    if let Some(bref) = buf.get_mut() {
+        if let Ok(mut wmap) = bref.map_writable() {
+            wmap.as_mut_slice().zeroize();
+            return true;
+        }
+    }
+    false
+}
+
+fn wipe_sample_buffer(sample: gst::Sample) -> bool {
+    let maybe_buf = sample.buffer_owned();
+    drop(sample);
+    if let Some(mut buf) = maybe_buf {
+        wipe_buffer_inplace(&mut buf)
+    } else {
+        false
+    }
+}
+
 fn copy_rgb_tight(src: &[u8], width: u32, height: u32, stride: usize) -> Vec<u8> {
     let row_bytes = (width * 3) as usize;
     let h = height as usize;
@@ -173,14 +193,7 @@ pub fn start_capture(cfg: &CaptureConfig) -> Result<(CaptureHandle, Receiver<Raw
                 };
 
                 // Wipe GstBuffer in-place before dropping sample when exclusively owned.
-                if let Some(mut buf) = sample.buffer_owned() {
-                    if let Some(bref) = buf.get_mut() {
-                        if let Ok(mut wmap) = bref.map_writable() {
-                            wmap.as_mut_slice().zeroize();
-                        }
-                    }
-                }
-                drop(sample);
+                let _ = wipe_sample_buffer(sample);
 
                 match tx.try_send(raw_frame) {
                     Ok(()) => Ok(gst::FlowSuccess::Ok),
@@ -202,4 +215,40 @@ pub fn start_capture(cfg: &CaptureConfig) -> Result<(CaptureHandle, Receiver<Raw
         .context("Failed to start GStreamer capture pipeline")?;
 
     Ok((CaptureHandle { pipeline }, rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wipe_buffer_inplace_zeroes_exclusively_owned_buffer() {
+        let _ = gst::init();
+        let mut buf = gst::Buffer::with_size(64).expect("allocate gst buffer");
+        {
+            let bref = buf.get_mut().expect("mutable buffer");
+            let mut wmap = bref.map_writable().expect("writable map");
+            wmap.as_mut_slice().fill(0xAB);
+        }
+
+        assert!(wipe_buffer_inplace(&mut buf));
+        let rmap = buf.map_readable().expect("readable map");
+        assert!(rmap.as_slice().iter().all(|&b| b == 0x00));
+    }
+
+    #[test]
+    fn wipe_sample_buffer_drops_sample_before_wiping() {
+        let _ = gst::init();
+        let sample = {
+            let mut buf = gst::Buffer::with_size(64).expect("allocate gst buffer");
+            {
+                let bref = buf.get_mut().expect("mutable buffer");
+                let mut wmap = bref.map_writable().expect("writable map");
+                wmap.as_mut_slice().fill(0xCD);
+            }
+            gst::Sample::builder().buffer(&buf).build()
+        };
+
+        assert!(wipe_sample_buffer(sample));
+    }
 }

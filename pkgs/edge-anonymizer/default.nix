@@ -5,10 +5,14 @@
   makeWrapper,
   glib,
   gst_all_1,
+  kmod,
+  gnugrep,
+  clippy,
   onnxruntime ? null,
   cudaPackages ? null,
   nvidiaJetpack ? null,
   backend ? "ort-cpu",
+  doClippy ? (backend == "ort-cpu"),
 }:
 assert lib.assertOneOf "backend" backend ["ort-cpu" "tensorrt"];
 assert (backend == "ort-cpu") -> (onnxruntime != null);
@@ -62,6 +66,12 @@ in
       buildNoDefaultFeatures = true;
       buildFeatures = [backend];
 
+      nativeCheckInputs = lib.optionals doClippy [clippy];
+
+      postCheck = lib.optionalString doClippy ''
+        cargo clippy --offline --no-default-features --features "${backend}" --all-targets -- -D warnings
+      '';
+
       nativeBuildInputs = [
         pkg-config
         makeWrapper
@@ -81,7 +91,7 @@ in
         wrapProgram "$out/bin/edge-anonymizer" \
           --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
           ${lib.optionalString (backend == "ort-cpu") ''--set-default ORT_DYLIB_PATH "${onnxruntime}/lib/libonnxruntime.so"''} \
-          ${lib.optionalString (backend == "tensorrt") ''--prefix LD_LIBRARY_PATH : "${trtLibPath}"''}
+          ${lib.optionalString (backend == "tensorrt") ''--prefix LD_LIBRARY_PATH : "${trtLibPath}" --prefix PATH : "${lib.makeBinPath [kmod gnugrep]}"''}
       '';
 
       meta = {

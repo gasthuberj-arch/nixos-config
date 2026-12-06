@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossbeam_channel::RecvTimeoutError;
+use gstreamer::prelude::ObjectExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::anonymize::{AnonymizeConfig, AnonymizedFrame};
@@ -158,13 +159,49 @@ fn run_check_env(cli: &Cli) -> Result<()> {
         "appsink",
         "appsrc",
     ];
+    let mut has_nvv4l2decoder = false;
+    let mut has_nvvidconv = false;
+    let mut has_nvv4l2h264enc = false;
     for name in elements {
-        let status = if gstreamer::ElementFactory::find(name).is_some() {
+        let present = gstreamer::ElementFactory::find(name).is_some();
+        match name {
+            "nvv4l2decoder" => has_nvv4l2decoder = present,
+            "nvvidconv" => has_nvvidconv = present,
+            "nvv4l2h264enc" => has_nvv4l2h264enc = present,
+            _ => {}
+        }
+        let status = if present { "ok" } else { "missing" };
+        println!("gst.{name}={status}");
+    }
+
+    let nvv4l2decoder_mjpeg_ok = if has_nvv4l2decoder {
+        match gstreamer::ElementFactory::make("nvv4l2decoder").build() {
+            Ok(elem) => elem.find_property("mjpeg").is_some(),
+            Err(err) => {
+                eprintln!("gst.nvv4l2decoder.instantiate_error={err}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    println!(
+        "gst.nvv4l2decoder.mjpeg={}",
+        if nvv4l2decoder_mjpeg_ok {
             "ok"
         } else {
             "missing"
-        };
-        println!("gst.{name}={status}");
+        }
+    );
+
+    if cfg!(feature = "tensorrt")
+        && !(has_nvv4l2decoder && has_nvvidconv && has_nvv4l2h264enc && nvv4l2decoder_mjpeg_ok)
+    {
+        anyhow::bail!(
+            "tensorrt backend requires L4T GStreamer elements (nvv4l2decoder with mjpeg \
+             property, nvvidconv, nvv4l2h264enc); ensure kmod and gnugrep are in PATH and \
+             L4T libraries are in LD_LIBRARY_PATH"
+        );
     }
 
     let ort_path = cli

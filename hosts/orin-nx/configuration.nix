@@ -1,8 +1,15 @@
-{pkgs, ...}: {
+{
+  pkgs,
+  self,
+  ...
+}: let
+  jtopPkg = pkgs.callPackage ../../pkgs/jetson-stats.nix {};
+in {
   imports = [
     # Universal baseline & server profile
     ../../modules/core/base.nix
     ../../modules/profiles/server.nix
+    ../../modules/services/edge-anonymizer.nix
   ];
 
   nixpkgs.overlays = [
@@ -34,7 +41,10 @@
     enable = true;
     som = "orin-nx";
     carrierBoard = "devkit";
+    maxClock = true;
   };
+
+  services.nvpmodel.profileNumber = 0;
 
   boot.loader.grub = {
     enable = true;
@@ -63,6 +73,7 @@
   # Networking & Tailscale
   networking.hostName = "orin-nx";
   networking.networkmanager.enable = true;
+  networking.firewall.trustedInterfaces = ["tailscale0"];
   services.tailscale.enable = true;
 
   # Dual-homed network configuration (Prevents ARP Flux & Asymmetric Routing drops on same subnet)
@@ -106,29 +117,57 @@
     uv
     python3
     llama-cpp
+    iotop
+    sysstat
+    btop
+    jtopPkg
+    ffmpeg-headless
+    mosquitto
   ];
 
-  # High Performance Mode (All 8 CPU Cores @ 2.0 GHz, Performance Governor)
-  systemd.services.jetson-performance-mode = {
-    description = "Enable Jetson MAXN Uncapped Performance Mode on Boot";
+  # Expose NVIDIA Jetson hardware telemetry via jtop daemon (/run/jtop.sock)
+  users.groups.jtop = {};
+  users.users.johannes.extraGroups = ["jtop"];
+
+  systemd.services.jtop = {
+    description = "Jetson Stats (jtop) monitoring service";
     wantedBy = ["multi-user.target"];
-    after = ["nvpmodel.service"];
+    after = ["systemd-modules-load.service" "nvpmodel.service"];
+    path = with pkgs; [
+      bash
+      coreutils
+      kmod
+      procps
+      util-linux
+      nvidia-jetpack.l4t-nvpmodel
+      nvidia-jetpack.l4t-tools
+    ];
+    environment.JTOP_SERVICE = "True";
     serviceConfig = {
-      Type = "oneshot";
-      RemainAfterExit = true;
-      ExecStart = pkgs.writeShellScript "enable-maxn-performance" ''
-        for i in 0 1 2 3 4 5 6 7; do
-          echo 1 > /sys/devices/system/cpu/cpu$i/online 2>/dev/null || true
-        done
-        for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-          echo performance > $g 2>/dev/null || true
-        done
-        for g in /sys/devices/platform/17000000.gpu/devfreq_dev/governor /sys/devices/17000000.gpu/devfreq/*/governor; do
-          echo performance > $g 2>/dev/null || true
-        done
-      '';
+      StateDirectory = "jtop";
+      ExecStart = "${jtopPkg}/bin/jtop --force";
+      Restart = "on-failure";
+      RestartSec = "10s";
     };
   };
+
+  homelab.services.edgeAnonymizer = {
+    enable = true;
+    package = self.packages.aarch64-linux.edge-anonymizer;
+    source = "usb";
+    device = "/dev/v4l/by-id/usb-046d_Logitech_Webcam_C925e_AEA6BB7F-video-index0";
+    backend = "tensorrt";
+    decoder = "nvdec";
+    encoder = "nvenc";
+    width = 1920;
+    height = 1080;
+    fps = 30;
+    maxInferenceMs = 33;
+  };
+
+  # Ensure GPU services start after nvpmodel sets MAXN so no GPU golden context locks TPC_PG_MASK.
+  systemd.services.edge-anonymizer.after = ["nvpmodel.service" "jetson_clocks.service"];
+  systemd.services.ollama.after = ["nvpmodel.service"];
 
   # Per-host SOPS secrets
   sops.defaultSopsFile = ../../secrets/orin-nx.yaml;

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # mint-github-app-token OWNER/REPO
 #
 # Prints a GitHub App installation token that is valid for 1 hour and can

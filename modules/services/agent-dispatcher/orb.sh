@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # orb: pausable per-repo agent microVMs on homelab (ADR-0006).
 #
 # An orb = one ZFS dataset (the guest's /home/user) + a state-table entry.

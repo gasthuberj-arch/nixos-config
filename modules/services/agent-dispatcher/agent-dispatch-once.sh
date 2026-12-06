@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # agent-dispatch-once --repo OWNER/REPO --issue N [--dry-run]
 #
 # Host side of one batch agent job, on top of the orb lifecycle:

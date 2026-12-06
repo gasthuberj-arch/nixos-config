@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # agent-dispatch-poll: run one job per open issue carrying TRIGGER_LABEL.
 # Environment: REPOSITORIES (space separated OWNER/REPO), TRIGGER_LABEL
 

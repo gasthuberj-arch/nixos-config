@@ -72,7 +72,7 @@ create_password_file() {
     chmod 600 "$file_path"
     echo -e "${GREEN}✓ Random password generated and saved to: $file_path${NC}\n"
   elif [[ $choice == "2" ]]; then
-    read -s -p "Enter password for $service: " password
+    read -r -s -p "Enter password for $service: " password
     echo
     printf '%s\n' "$password" >"$file_path"
     chmod 600 "$file_path"

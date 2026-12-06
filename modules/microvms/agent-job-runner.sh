@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Runs once, as `user`, inside a batch orb: the host dropped spec.md into
 # /run/orb-job (virtiofs share). Turns one GitHub issue into one PR.
 #
@@ -51,7 +52,7 @@ if [[ ! -d "$workspace/.git" ]]; then
   echo "agent-job-runner: $workspace missing (orb-clone failed?)" >&2
   exit 4
 fi
-cd "$workspace"
+cd "$workspace" || exit
 if [[ "$(git branch --show-current)" != "$branch" ]]; then
   git switch -c "$branch"
 fi

@@ -30,3 +30,12 @@ age-keys.txt
 # Local development
 .env
 .env.local
+
+# Rust build artifacts
+pkgs/edge-anonymizer/target/
+
+# Pre-commit generated Nix store symlink
+.pre-commit-config.yaml
+
+# Exported ONNX model weights
+models/

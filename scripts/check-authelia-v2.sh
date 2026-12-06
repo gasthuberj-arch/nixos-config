@@ -23,7 +23,7 @@ nix eval .#nixosConfigurations.homelab.config.services.authelia.instances.main.s
 echo -e "${GREEN}✓${NC} Config rendered\n"
 
 echo -e "${BLUE}[2/4]${NC} Generating mock RSA key..."
-nix run nixpkgs#openssl -- genrsa -out "$TMP_DIR/rsa_key.pem" 2048 2>&1 > /dev/null
+nix run nixpkgs#openssl -- genrsa -out "$TMP_DIR/rsa_key.pem" 2048 >/dev/null 2>&1
 echo -e "${GREEN}✓${NC} RSA key generated\n"
 
 echo -e "${BLUE}[3/4]${NC} Adding mock secrets for validation..."

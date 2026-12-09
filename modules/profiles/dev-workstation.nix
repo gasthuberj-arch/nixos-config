@@ -3,6 +3,8 @@
   pkgs-unstable,
   ...
 }: {
+  imports = [../nix-ld-ldconfig.nix];
+
   # k3s/Longhorn now live in libvirt VMs instead of bare metal — NixOS's
   # non-FHS layout fights Longhorn's hardcoded /usr/bin path assumptions,
   # and a real guest kernel avoids that class of problem entirely.

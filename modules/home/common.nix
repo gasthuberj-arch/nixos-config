@@ -236,7 +236,8 @@ in {
 
     # GUI Applications & Browsers
     google-chrome
-    proton-vpn
+    # Stable lags behind the minimum client version Proton enforces server-side.
+    pkgs-unstable.proton-vpn
     thunderbird
     keepassxc
     libreoffice

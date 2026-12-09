@@ -133,6 +133,8 @@ To build high-speed efficiency before Day 1, practice these 3 drill sequences:
   ```
 - Because `~/.local/bin` is in `$PATH`, run `agy` directly from any terminal.
 
+`/sbin/ldconfig` is a read-only shim ([`modules/nix-ld-ldconfig.nix`](../modules/nix-ld-ldconfig.nix)): `ldconfig -p` lists the nix-ld libraries so Python's `ctypes.util.find_library` finds them; every other invocation is a no-op.
+
 ---
 
 ## 6. Rebuilding & Modifying Configuration
@@ -151,7 +153,8 @@ sudo nixos-rebuild switch --flake /home/johannes/code/nixos-config#work-laptop
 ```
 
 ### Key Configuration Files
-- **System Services, Docker, Nix-LD, Fonts:** [`hosts/work-laptop/configuration.nix`](file:///home/johannes/code/nixos-config/hosts/work-laptop/configuration.nix)
+- **Docker, Nix-LD, Fonts:** [`modules/profiles/dev-workstation.nix`](../modules/profiles/dev-workstation.nix)
+- **System Services:** [`hosts/work-laptop/configuration.nix`](file:///home/johannes/code/nixos-config/hosts/work-laptop/configuration.nix)
 - **User Tools, Neovim, Hyprland Bindings:** [`hosts/work-laptop/home.nix`](file:///home/johannes/code/nixos-config/hosts/work-laptop/home.nix)
 - **Disk & Btrfs Subvolume Layout:** [`hosts/work-laptop/disko-config.nix`](file:///home/johannes/code/nixos-config/hosts/work-laptop/disko-config.nix)
 - **Hardware Drivers & Kernel Modules:** [`hosts/work-laptop/hardware-configuration.nix`](file:///home/johannes/code/nixos-config/hosts/work-laptop/hardware-configuration.nix)

@@ -74,6 +74,12 @@ in {
   networking.hostName = "orin-nx";
   networking.networkmanager.enable = true;
   networking.firewall.trustedInterfaces = ["tailscale0"];
+  # Allow home LAN (192.168.178.0/24) to reach edge-anonymizer RTSP (8554) and MQTT (1883)
+  # so LAN hosts without Tailscale/SSH access (e.g. work-laptop) can run the live demo dashboard.
+  networking.firewall.extraCommands = ''
+    iptables -w -A nixos-fw -s 192.168.178.0/24 -p tcp --dport 8554 -j nixos-fw-accept
+    iptables -w -A nixos-fw -s 192.168.178.0/24 -p tcp --dport 1883 -j nixos-fw-accept
+  '';
   services.tailscale.enable = true;
 
   # Dual-homed network configuration (Prevents ARP Flux & Asymmetric Routing drops on same subnet)
@@ -165,6 +171,7 @@ in {
     height = 1080;
     fps = 30;
     maxInferenceMs = 33;
+    allowLiveControl = true;
   };
 
   # Ensure GPU services start after nvpmodel sets MAXN so no GPU golden context locks TPC_PG_MASK.

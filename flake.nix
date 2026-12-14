@@ -155,10 +155,24 @@
 
     # Development shells
     devShells.${system} = {
-      default = pkgs.mkShell {
-        inherit (self.checks.${system}.pre-commit-check) shellHook;
-        buildInputs = self.checks.${system}.pre-commit-check.enabledPackages;
-      };
+      default = let
+        preCommit = self.checks.${system}.pre-commit-check;
+      in
+        pkgs.mkShell {
+          shellHook = ''
+            ${preCommit.shellHook}
+            # git-hooks.nix only GC-roots .pre-commit-config.yaml (the hook binaries), not prek itself.
+            # Pin the prek runner too so periodic nix.gc cannot break .git/hooks/pre-commit.
+            if git_common_dir=$(${preCommit.config.gitPackage}/bin/git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+              prek_root="$git_common_dir/prek-gc-root"
+              if [ ! -e "$prek_root" ] || [ "$(readlink "$prek_root" 2>/dev/null)" != "${preCommit.config.package}" ]; then
+                [ -L "$prek_root" ] && rm -f "$prek_root"
+                nix-store --add-root "$prek_root" --indirect --realise "${preCommit.config.package}" >/dev/null
+              fi
+            fi
+          '';
+          buildInputs = preCommit.enabledPackages;
+        };
 
       edge-anonymizer = edge-anonymizer.devShells.${system}.default;
     };

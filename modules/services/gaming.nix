@@ -6,6 +6,7 @@
 }:
 with lib; let
   cfg = config.homelab.services.gaming;
+  steamrt4 = pkgs.callPackage ../../pkgs/steamrt4.nix {};
 
   # Helper to reduce repetition for emulator options
   mkEmulator = name: desc: {
@@ -87,19 +88,7 @@ in {
       enable = mkOption {
         type = types.bool;
         default = true;
-        description = "Isolate gaming services in a dedicated systemd slice and restrict filesystem access to sensitive service secrets and state.";
-      };
-
-      inaccessiblePaths = mkOption {
-        type = types.listOf types.str;
-        default =
-          [
-            "-/persist/secrets"
-            "-/run/secrets"
-            "-/run/secrets.d"
-          ]
-          ++ map (d: "-${d}") (builtins.filter (d: d != "/var/lib/sunshine") config.homelab.persistence.directories);
-        description = "Paths made inaccessible to the Sunshine gaming service.";
+        description = "Isolate gaming services in a dedicated gaming.slice for cgroup resource accounting.";
       };
     };
   };
@@ -156,7 +145,15 @@ in {
       };
     };
 
-    # Fix Wayland environment and apply containment for Sunshine
+    # Fix Wayland environment and place Sunshine in gaming.slice.
+    # In an unprivileged systemd --user unit, NoNewPrivileges, seccomp filters
+    # (RestrictSUIDSGID, LockPersonality), and mount-namespace directives
+    # (PrivateTmp, Protect*, InaccessiblePaths) force NoNewPrivs=1 and/or a
+    # private user namespace, which strips file capabilities
+    # (cap_sys_admin,cap_sys_nice+p) from /run/wrappers/bin/sunshine and breaks
+    # KMS DRM capture. Secret/service directories under /persist/secrets,
+    # /run/secrets.d, and /var/lib/* are already protected from UID 1000 by
+    # UNIX permissions (0700/0750).
     systemd.user.services.sunshine = mkIf cfg.sunshine.enable {
       serviceConfig =
         {
@@ -164,15 +161,36 @@ in {
         }
         // optionalAttrs cfg.isolation.enable {
           Slice = "gaming.slice";
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          ProtectControlGroups = true;
-          ProtectKernelTunables = true;
-          ProtectKernelModules = true;
-          RestrictSUIDSGID = true;
-          LockPersonality = true;
-          InaccessiblePaths = cfg.isolation.inaccessiblePaths;
         };
+    };
+
+    systemd.user.services.umu-steamrt4 = {
+      description = "Link Nix-managed Steam Linux Runtime 4 for umu-launcher";
+      wantedBy = ["default.target"];
+      unitConfig.ConditionUser = cfg.user;
+      restartTriggers = [steamrt4];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        set -euo pipefail
+        umu_dir="$HOME/.local/share/umu"
+        target="$umu_dir/steamrt4"
+        stamp="$target/.nix-source"
+        mkdir -p "$umu_dir" "$umu_dir/steamrt4-var"
+
+        if [ -L "$target" ] || [ ! -d "$target" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "${steamrt4}" ]; then
+          staging="$umu_dir/.steamrt4.staging"
+          rm -rf "$staging"
+          mkdir -p "$staging"
+          cp -a "${steamrt4}/." "$staging/"
+          ${pkgs.findutils}/bin/find "$staging" -not -type l -exec chmod u+w {} +
+          printf '%s\n' "${steamrt4}" > "$staging/.nix-source"
+          rm -rf "$target"
+          mv "$staging" "$target"
+        fi
+      '';
     };
 
     # --- Packages & Emulators ---
@@ -181,7 +199,18 @@ in {
       [
         mangohud
         protonup-qt
-        heroic
+        (heroic.override {
+          extraLibraries = p: [p.SDL2];
+          extraEnv = {
+            UMU_RUNTIME_UPDATE = "0";
+            PRESSURE_VESSEL_VARIABLE_DIR = "/home/${cfg.user}/.local/share/umu/steamrt4-var";
+            # Sunshine's virtual BLE Xbox Series gamepad (045e:0b13) is PID-spoofed to 045e:028e
+            # by xpadneo, breaking SDL3 HIDAPI parsing on /dev/hidraw*. Force Proton + SDL onto
+            # Linux evdev (/dev/input/event*), where xpadneo decodes reports cleanly.
+            PROTON_PREFER_SDL = "1";
+            SDL_JOYSTICK_HIDAPI = "0";
+          };
+        })
       ]
       ++ (optional cfg.sunshine.enable sunshine)
       ++ (optionals cfg.emulators.enable (

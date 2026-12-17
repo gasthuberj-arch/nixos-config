@@ -241,7 +241,7 @@
       enable = true;
       sunshine = {
         enable = true;
-        openFirewall = false;
+        openFirewall = true;
       };
       emulators = {
         enable = true;

@@ -34,6 +34,7 @@
     ../../modules/services/hdd-spindown.nix
     ../../modules/services/gpu-power.nix
     ../../modules/services/agent-dispatcher.nix
+    ../../modules/services/restic-server.nix
   ];
 
   # --- ZFS Boot & Pool Hardware Configuration ---
@@ -121,6 +122,7 @@
       "actual.homelab.lan"
       "headscale.homelab.lan"
       "status.homelab.lan"
+      "backup.homelab.lan"
     ];
   };
 
@@ -195,6 +197,21 @@
       enable = true;
       port = 3001;
       subdomain = "status";
+    };
+
+    # Restic REST backup server (append-only, backed by SATA RAIDZ1 /backups)
+    restic-server = {
+      enable = true;
+      port = 8002;
+      subdomain = "backup";
+      dataDir = "/backups/restic";
+      appendOnly = true;
+      privateRepos = true;
+      htpasswdFile = config.sops.secrets."restic/htpasswd".path;
+      pruneJobs.personal-laptop = {
+        repository = "/backups/restic/personal-laptop";
+        passwordFile = config.sops.secrets."restic/personal_laptop_password".path;
+      };
     };
 
     # Automatic HDD Spindown for SATA RAIDZ1 cold storage
@@ -305,7 +322,19 @@
   sops = {
     defaultSopsFile = ../../secrets/homelab.yaml;
     age.sshKeyPaths = ["/persist/etc/ssh/ssh_host_ed25519_key"];
-    secrets."agent_dispatcher/github_app_private_key" = {};
+    secrets = {
+      "agent_dispatcher/github_app_private_key" = {};
+      "restic/htpasswd" = {
+        owner = "restic";
+        group = "restic";
+        mode = "0400";
+      };
+      "restic/personal_laptop_password" = {
+        owner = "restic";
+        group = "restic";
+        mode = "0400";
+      };
+    };
   };
 
   # State version

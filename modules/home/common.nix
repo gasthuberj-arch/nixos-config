@@ -91,6 +91,47 @@
     '';
   };
 
+  # Warn in Waybar when no successful Restic backup has been recorded in >3 days.
+  # Silent on hosts without /var/lib/restic-backup-status (e.g. work-laptop).
+  waybarBackupStale = pkgs.writeShellApplication {
+    name = "waybar-backup-stale";
+    runtimeInputs = with pkgs; [coreutils jq];
+    text = ''
+      status_dir="/var/lib/restic-backup-status"
+      status_file="$status_dir/homelab.last-success"
+
+      if [ ! -d "$status_dir" ]; then
+        jq -cn '{text: ""}'
+        exit 0
+      fi
+
+      last=""
+      if [ -r "$status_file" ]; then
+        last=$(tr -d '[:space:]' < "$status_file")
+      fi
+
+      if ! [[ "$last" =~ ^[0-9]+$ ]]; then
+        jq -cn '{text: "⚠ backup never", class: "backup-stale",
+          tooltip: "No successful Restic backup recorded yet"}'
+        exit 0
+      fi
+
+      now=$(date +%s)
+      age=$((now - 10#$last))
+      max_age=$((3 * 86400))
+
+      if [ "$age" -le "$max_age" ]; then
+        jq -cn '{text: ""}'
+        exit 0
+      fi
+
+      days=$((age / 86400))
+      jq -cn --arg d "$days" \
+        '{text: "⚠ backup \($d)d", class: "backup-stale",
+          tooltip: "Last successful backup was \($d) days ago\nClick to inspect service status"}'
+    '';
+  };
+
   volumeNotify = pkgs.writeShellApplication {
     name = "volume-notify";
     runtimeInputs = with pkgs; [wireplumber gawk dunst];
@@ -831,6 +872,7 @@ in {
           "privacy"
           "systemd-failed-units"
           "custom/reboot-needed"
+          "custom/backup-stale"
           "idle_inhibitor"
           "pulseaudio"
           "network"
@@ -875,6 +917,12 @@ in {
           exec = lib.getExe waybarRebootNeeded;
           return-type = "json";
           interval = 60;
+        };
+        "custom/backup-stale" = {
+          exec = lib.getExe waybarBackupStale;
+          return-type = "json";
+          interval = 300;
+          on-click = "kitty --hold sh -c 'systemctl status restic-backups-homelab.service restic-backups-homelab.timer; journalctl -u restic-backups-homelab.service -n 30 --no-pager'";
         };
         "clock" = {
           tooltip-format = "<big>{:%Y %B}</big>\n<tt><small>{calendar}</small></tt>";

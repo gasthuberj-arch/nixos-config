@@ -1,4 +1,8 @@
-{pkgs, ...}: {
+{
+  config,
+  pkgs,
+  ...
+}: {
   imports = [
     ./hardware-configuration.nix
     ./disko-config.nix
@@ -6,6 +10,7 @@
     ../../modules/desktop/hyprland.nix
     ../../modules/desktop/greetd.nix
     ../../modules/profiles/dev-workstation.nix
+    ../../modules/services/restic-backup.nix
   ];
 
   networking.hostName = "personal-laptop";
@@ -74,8 +79,29 @@
     "d /data 0755 johannes users -"
   ];
 
+  # Daily encrypted Restic backup of /home/johannes to homelab over Tailscale
+  homelab.services.restic-backup = {
+    enable = true;
+    name = "homelab";
+    repository = "rest:https://backup.homelab.lan/personal-laptop/";
+    healthCheckUrl = "https://backup.homelab.lan/";
+    passwordFile = config.sops.secrets."restic/repo_password".path;
+    environmentFile = config.sops.secrets."restic/rest_env".path;
+    paths = ["/home/johannes"];
+  };
+
   # Per-host SOPS secrets
-  sops.defaultSopsFile = ../../secrets/personal-laptop.yaml;
+  sops = {
+    defaultSopsFile = ../../secrets/personal-laptop.yaml;
+    secrets = {
+      "restic/repo_password" = {
+        mode = "0400";
+      };
+      "restic/rest_env" = {
+        mode = "0400";
+      };
+    };
+  };
 
   # System state version
   system.stateVersion = "25.11";

@@ -11,12 +11,12 @@
 #   nix hash convert --to sri --hash-algo sha256 $(nix-prefetch-url <url>)
 stdenv.mkDerivation rec {
   pname = "antigravity";
-  version = "1.5.30";
-  buildId = "6546581994995712";
+  version = "1.6.1";
+  buildId = "5833254750781440";
 
   src = fetchurl {
     url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-${buildId}/linux-x64/cli_linux_x64.tar.gz";
-    hash = "sha256-cW9K88cUkstrQqcbzjnM5/hhwwH2kZulNIwpWtsDYGA=";
+    hash = "sha256-dz1+a9zUjV1SLgn/oQC1bTJHqV1XD0Gtcv5M5N0vljs=";
   };
 
   nativeBuildInputs = [

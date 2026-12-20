@@ -15,6 +15,7 @@
   config,
   lib,
   pkgs,
+  pkgs-unstable,
   inputs,
   ...
 }: let
@@ -190,6 +191,9 @@ in {
     # --- Hypervisor & store ---------------------------------------------
     microvm = {
       hypervisor = "cloud-hypervisor";
+      # nixos-26.05's cloud-hypervisor-53.1 is marked insecure (GHSA-v7p5-939x-236r);
+      # use patched 55.0 from nixpkgs-unstable until nixos-26.05 backports >= 54.2.
+      cloud-hypervisor.package = pkgs-unstable.cloud-hypervisor;
       inherit (cfg) vcpu;
       mem = cfg.memMb;
       vsock.cid = d.cid;

@@ -19,6 +19,7 @@
   config,
   lib,
   pkgs,
+  pkgs-unstable,
   inputs,
   ...
 }: let
@@ -39,7 +40,7 @@
   mkSlot = n: let
     vm = inputs.nixpkgs.lib.nixosSystem {
       inherit (pkgs.stdenv.hostPlatform) system;
-      specialArgs = {inherit inputs;};
+      specialArgs = {inherit inputs pkgs-unstable;};
       modules = [
         inputs.microvm.nixosModules.microvm
         ../microvms/agent-worker.nix

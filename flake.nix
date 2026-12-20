@@ -99,7 +99,7 @@
     # Ephemeral agent microVM in interactive sandbox mode (no job share, no network)
     agentSandbox = nixpkgs.lib.nixosSystem {
       inherit system;
-      specialArgs = {inherit inputs;};
+      specialArgs = {inherit inputs pkgs-unstable;};
       modules = [
         inputs.microvm.nixosModules.microvm
         ./modules/microvms/agent-worker.nix

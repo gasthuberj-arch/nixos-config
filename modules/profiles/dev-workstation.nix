@@ -1,4 +1,5 @@
 {
+  lib,
   pkgs,
   pkgs-unstable,
   ...
@@ -9,6 +10,10 @@
   # non-FHS layout fights Longhorn's hardcoded /usr/bin path assumptions,
   # and a real guest kernel avoids that class of problem entirely.
   virtualisation.libvirtd.enable = true;
+  # nixos-26.05's cloud-hypervisor-53.1 is marked insecure (GHSA-v7p5-939x-236r)
+  # and pulled in unconditionally by libvirtd's virtchd.service; use patched 55.0
+  # from nixpkgs-unstable until nixos-26.05 backports >= 54.2.
+  systemd.services.virtchd.path = lib.mkForce [pkgs-unstable.cloud-hypervisor];
   programs.virt-manager.enable = true;
   environment.systemPackages = with pkgs; [
     virt-viewer

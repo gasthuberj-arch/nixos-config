@@ -142,6 +142,7 @@ in {
         datasources.settings.datasources = [
           (mkIf cfg.prometheus.enable {
             name = "Prometheus";
+            uid = "prometheus";
             type = "prometheus";
             access = "proxy";
             url = "http://127.0.0.1:${toString cfg.prometheus.port}";
@@ -164,6 +165,79 @@ in {
             options.path = "/var/lib/grafana/dashboards";
           }
         ];
+
+        alerting.rules.settings = mkIf (cfg.prometheus.enable && (config.homelab.services.agentDispatcher.enable or false) && (config.homelab.services.agentDispatcher.monitoring.enable or false)) {
+          apiVersion = 1;
+          groups = [
+            {
+              orgId = 1;
+              name = "agent-dispatcher-security";
+              folder = "Security";
+              interval = "1m";
+              rules = [
+                {
+                  uid = "agent-vm-kill-switch-triggered";
+                  title = "Agent orb kill-switch triggered";
+                  condition = "B";
+                  for = "0s";
+                  noDataState = "OK";
+                  execErrState = "Alerting";
+                  annotations = {
+                    summary = "Automated agent orb kill-switch fired";
+                    description = "One or more agent orbs triggered host security containment (increase(agent_vm_kill_switch_triggers_total[5m]) > 0). Inspect kill-reasons and incident logs on homelab.";
+                  };
+                  labels = {
+                    severity = "critical";
+                    service = "agent-dispatcher";
+                  };
+                  data = [
+                    {
+                      refId = "A";
+                      datasourceUid = "prometheus";
+                      relativeTimeRange = {
+                        from = 300;
+                        to = 0;
+                      };
+                      model = {
+                        expr = "sum(increase(agent_vm_kill_switch_triggers_total[5m]))";
+                        instant = true;
+                        refId = "A";
+                      };
+                    }
+                    {
+                      refId = "B";
+                      datasourceUid = "__expr__";
+                      relativeTimeRange = {
+                        from = 300;
+                        to = 0;
+                      };
+                      model = {
+                        type = "threshold";
+                        expression = "A";
+                        refId = "B";
+                        conditions = [
+                          {
+                            evaluator = {
+                              type = "gt";
+                              params = [0];
+                            };
+                            operator = {
+                              type = "and";
+                            };
+                            reducer = {
+                              type = "last";
+                              params = [];
+                            };
+                          }
+                        ];
+                      };
+                    }
+                  ];
+                }
+              ];
+            }
+          ];
+        };
       };
     };
 
@@ -215,6 +289,16 @@ in {
           static_configs = [
             {
               targets = ["127.0.0.1:${toString config.services.prometheus.exporters.zfs.port}"];
+            }
+          ];
+        })
+
+        # Agent orb dispatcher security & egress metrics
+        (mkIf ((config.homelab.services.agentDispatcher.enable or false) && (config.homelab.services.agentDispatcher.monitoring.enable or false)) {
+          job_name = "agent-dispatcher";
+          static_configs = [
+            {
+              targets = ["127.0.0.1:${toString config.homelab.services.agentDispatcher.monitoring.metricsPort}"];
             }
           ];
         })

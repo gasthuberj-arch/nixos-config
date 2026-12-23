@@ -35,6 +35,20 @@
     model = cfg.agyModel;
   });
 
+  # Shared CA environment when the host MITM inspection proxy is active.
+  proxyCaBundle = "/etc/ssl/certs/ca-certificates.crt";
+  proxyEnv = {
+    SSL_CERT_FILE = proxyCaBundle;
+    NIX_SSL_CERT_FILE = proxyCaBundle;
+    CURL_CA_BUNDLE = proxyCaBundle;
+    REQUESTS_CA_BUNDLE = proxyCaBundle;
+    GIT_SSL_CAINFO = proxyCaBundle;
+    PIP_CERT = proxyCaBundle;
+    CARGO_HTTP_CAINFO = proxyCaBundle;
+    npm_config_cafile = proxyCaBundle;
+    NODE_EXTRA_CA_CERTS = proxyCaBundle;
+  };
+
   runner = pkgs.writeShellApplication {
     name = "agent-job-runner";
     runtimeInputs =
@@ -136,11 +150,31 @@ in {
       default = null;
       description = "Command run in the repo when agentBackend = \"custom\". Receives $SPEC_FILE.";
     };
-    network.enable = lib.mkOption {
-      type = lib.types.bool;
-      default = orb;
-      defaultText = lib.literalExpression "config.agentWorker.slot != null";
-      description = "TAP networking (the host must provide derived.tapId on br-agent).";
+    network = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = orb;
+        defaultText = lib.literalExpression "config.agentWorker.slot != null";
+        description = "TAP networking (the host must provide derived.tapId on br-agent).";
+      };
+      dns = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = ["1.1.1.1" "9.9.9.9"];
+        description = "DNS resolvers configured on the guest network interface.";
+      };
+    };
+    proxy = {
+      enable = lib.mkEnableOption "host HTTP/HTTPS inspection proxy and CA trust propagation";
+      url = lib.mkOption {
+        type = lib.types.str;
+        default = "http://10.240.0.1:8080";
+        description = "Explicit HTTP/HTTPS proxy URL exposed by the host.";
+      };
+      caCertPath = lib.mkOption {
+        type = lib.types.str;
+        default = "${jobMount}/proxy-ca.pem";
+        description = "Guest runtime path containing the proxy's public CA certificate.";
+      };
     };
   };
 
@@ -264,8 +298,48 @@ in {
       matchConfig.Type = "ether";
       address = [d.address];
       gateway = [d.gateway];
-      # Public resolvers only: never ask the homelab split-horizon DNS.
-      dns = ["1.1.1.1" "9.9.9.9"];
+      # Public resolvers only by default; dispatcher overrides to 10.240.0.1 when DNS proxy is active.
+      dns = cfg.network.dns;
+    };
+
+    # --- Host inspection proxy & runtime CA trust -------------------------
+    networking.proxy = lib.mkIf (cfg.proxy.enable && orb) {
+      default = cfg.proxy.url;
+      noProxy = "127.0.0.1,localhost";
+    };
+
+    environment.variables = lib.mkIf (cfg.proxy.enable && orb) proxyEnv;
+
+    systemd.services.agent-proxy-ca = lib.mkIf (cfg.proxy.enable && orb) {
+      description = "Merge runtime host inspection proxy CA into guest trust bundle";
+      wantedBy = ["multi-user.target"];
+      unitConfig.RequiresMountsFor = [jobMount];
+      before = ["nix-daemon.service" "orb-clone.service" "agent-job-runner.service" "getty@ttyS0.service"];
+      path = [pkgs.coreutils];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        install -d -m 0755 /run/agent-proxy-ca
+        base_bundle=/etc/static/ssl/certs/ca-certificates.crt
+        if [ ! -e "$base_bundle" ]; then
+          base_bundle=$(readlink -f /etc/ssl/certs/ca-certificates.crt)
+        fi
+        cp "$base_bundle" /run/agent-proxy-ca/ca-bundle.crt.tmp
+        chmod 0644 /run/agent-proxy-ca/ca-bundle.crt.tmp
+        if [ -s ${lib.escapeShellArg cfg.proxy.caCertPath} ]; then
+          printf '\n' >> /run/agent-proxy-ca/ca-bundle.crt.tmp
+          cat ${lib.escapeShellArg cfg.proxy.caCertPath} >> /run/agent-proxy-ca/ca-bundle.crt.tmp
+          cp ${lib.escapeShellArg cfg.proxy.caCertPath} /run/agent-proxy-ca/proxy-ca.pem
+          chmod 0644 /run/agent-proxy-ca/proxy-ca.pem
+        fi
+        mv -f /run/agent-proxy-ca/ca-bundle.crt.tmp /run/agent-proxy-ca/ca-bundle.crt
+        mkdir -p /etc/ssl/certs /etc/pki/tls/certs
+        ln -sfn /run/agent-proxy-ca/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+        ln -sfn /run/agent-proxy-ca/ca-bundle.crt /etc/ssl/certs/ca-bundle.crt
+        ln -sfn /run/agent-proxy-ca/ca-bundle.crt /etc/pki/tls/certs/ca-bundle.crt
+      '';
     };
 
     # --- Nix inside the guest ---------------------------------------------
@@ -394,7 +468,19 @@ in {
         RequiresMountsFor = [home jobMount];
         ConditionPathExists = "${jobMount}/orb.json";
       };
-      environment.SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+      environment =
+        {
+          SSL_CERT_FILE = proxyCaBundle;
+        }
+        // lib.optionalAttrs cfg.proxy.enable (proxyEnv
+          // {
+            HTTP_PROXY = cfg.proxy.url;
+            HTTPS_PROXY = cfg.proxy.url;
+            http_proxy = cfg.proxy.url;
+            https_proxy = cfg.proxy.url;
+            NO_PROXY = "127.0.0.1,localhost";
+            no_proxy = "127.0.0.1,localhost";
+          });
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -418,12 +504,22 @@ in {
         SuccessAction = "poweroff";
         FailureAction = "poweroff";
       };
-      environment = {
-        AGENT_BACKEND = cfg.agentBackend;
-        CUSTOM_AGENT_COMMAND = lib.optionalString (cfg.customAgentCommand != null) cfg.customAgentCommand;
-        HOME = home;
-        SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
-      };
+      environment =
+        {
+          AGENT_BACKEND = cfg.agentBackend;
+          CUSTOM_AGENT_COMMAND = lib.optionalString (cfg.customAgentCommand != null) cfg.customAgentCommand;
+          HOME = home;
+          SSL_CERT_FILE = proxyCaBundle;
+        }
+        // lib.optionalAttrs cfg.proxy.enable (proxyEnv
+          // {
+            HTTP_PROXY = cfg.proxy.url;
+            HTTPS_PROXY = cfg.proxy.url;
+            http_proxy = cfg.proxy.url;
+            https_proxy = cfg.proxy.url;
+            NO_PROXY = "127.0.0.1,localhost";
+            no_proxy = "127.0.0.1,localhost";
+          });
       serviceConfig = {
         Type = "oneshot";
         User = "user";

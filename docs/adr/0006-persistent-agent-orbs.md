@@ -69,12 +69,14 @@ informed: Future administrators, documentation readers
 
 * Guest sshd listens on AF_VSOCK port 22 only. The guest needs kernel param `systemd.ssh_auto=no`, else systemd-ssh-generator binds its own vsock:22 socket.
 * `orb attach <id> [-L port]` runs ssh with `ProxyCommand=systemd-ssh-proxy` to host `vsock-mux/run/orbs/slot<N>/vm/notify.vsock` (cloud-hypervisor hybrid vsock) and lands in tmux session `main`. No Caddy portals.
-* `isolation.nft` unchanged for every orb. Per-orb allowlist sets keyed by orb IP: not yet implemented.
+* `isolation.nft` enforces per-slot egress quotas (`slot<N>_egress`), `kill_src` drop sets at the top of `prerouting`/`input`/`forward` (preserved across reloads), `allowed_v4` populated by `dnsmasq --nftset`, DNS redirect to `10.240.0.1:53`, no TCP `22` forward, and `agent-proxy` `output` SSRF drops (allowing only `br-agent` responses and `127.0.0.1`/`127.0.0.53` port `53`).
+* `agent-dispatcher-killswitch`, `agent-dispatcher-watcher`, and `agent-dispatcher-proxy` key all state, secrets, quotas, and flow termination by slot (`orb-slots.json`), so killing or throttling one orb never disrupts sibling slots. All four security services are hardened with `mkHardenedService`; incident logs stay in tmpfs (`/run/agent-dispatcher/incidents`) unless `monitoring.persistIncidents = true`.
+* Prometheus scrapes `agent-dispatcher-killswitch` and Grafana provisions an alert rule on `increase(agent_vm_kill_switch_triggers_total[5m]) > 0`.
 
 ### Secrets and agent
 
-* GitHub: the host mints a 1-hour token scoped to the orb's repo (`mint-github-app-token.sh`), writes it to the job share as `github_token` at spawn and rewrites it every 30 min (`orbs-token-refresh.timer`). The guest's git credential helper and `gh` wrapper re-read the file on every call. No vsock server.
-* agy: the owner's Google OAuth login (plan quota, no per-token cost).
+* GitHub: the host mints a 1-hour token scoped to the orb's repo (`mint-github-app-token.sh`) and re-mints it every 30 min (`orbs-token-refresh.timer`). When `proxy.enable && proxy.secretlessGuest` (default), guests receive only a random canary placeholder in `/run/orb-job/github_token` (and `llm_api_key`), while real tokens live in root/`agent-proxy` `/run/agent-dispatcher/proxy-secrets/slot<N>.json` and are injected strictly for exact pinned host/scheme/port/path pairs (`github.com/<repo>.git/*`, `api.github.com/repos/<repo>/*`, optional `/graphql`). `orb refresh-tokens` preserves the canary in the guest and updates only the host secrets file.
+* agy: the owner's Google OAuth login (plan quota, no per-token cost). Note that `agy` OAuth credentials are **not** Secretless-swapped because `agy` manages its own refresh token inside guest tmpfs `~/.gemini`; default `proxy.allowedHosts` permits `*.googleapis.com` and `accounts.google.com`.
   * Logged in once on the host with the paste-code flow, stored root-only under `/persist/orbs/agy-cred` (agy writes it itself, so sops cannot hold it).
   * Copied into the guest's tmpfs `~/.gemini` per boot; never on the orb dataset or in its snapshots.
   * Only orbs for repos on the owner allowlist (the batch poller's list) receive it.

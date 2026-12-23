@@ -88,8 +88,29 @@ result=$(orb wait "$id") || result='{"status": "orb wait failed"}'
 status=$(jq -r '.status // "none (timeout or crash)"' <<<"$result")
 pr_url=$(jq -r '.pr_url // empty' <<<"$result")
 clarification=$(jq -r '.clarification // empty' <<<"$result")
+kill_rule=$(jq -r '.kill_reason.rule // empty' <<<"$result")
+kill_source=$(jq -r '.kill_reason.source // empty' <<<"$result")
+kill_host=$(jq -r '.kill_reason.host // empty' <<<"$result")
+kill_detail=$(jq -r '.kill_reason.detail // empty' <<<"$result")
 echo "agent-dispatch-once: orb $id exit status: $status"
-if [[ "$status" == 0 && ("$dry_run" == true || -n "$pr_url") ]]; then
+if [[ -n "$kill_rule" ]]; then
+  echo "agent-dispatch-once: orb $id killed by policy ($kill_rule / $kill_source): $kill_detail" >&2
+  relabel agent-in-progress agent-killed-policy
+  if [[ "$dry_run" == false ]]; then
+    body="Agent run terminated by host security policy.
+- **Rule:** \`$kill_rule\`
+- **Source:** \`${kill_source:-unknown}\`"
+    if [[ -n "$kill_host" ]]; then
+      body+=$'\n'"- **Target host:** \`$kill_host\`"
+    fi
+    if [[ -n "$kill_detail" ]]; then
+      body+=$'\n'"- **Detail:** $kill_detail"
+    fi
+    body+=$'\n\n'"See \`journalctl -u orb-$id\` and host incident logs for details."
+    gh issue comment "$issue" --repo "$repo" --body "$body" >/dev/null
+  fi
+  exit 1
+elif [[ "$status" == 0 && ("$dry_run" == true || -n "$pr_url") ]]; then
   relabel agent-in-progress agent-completed
   if [[ "$dry_run" == false && -n "$pr_url" ]]; then
     gh issue comment "$issue" --repo "$repo" --body "Agent opened $pr_url" >/dev/null

@@ -41,9 +41,10 @@ Chosen option: **Option 1 - `cloud-hypervisor` microVMs with `virtiofs` `/nix/st
 2. **Host Control Plane ([agent-dispatcher.nix](../../modules/services/agent-dispatcher.nix)):**
    - `mint-github-app-token.sh` signs a 9-minute RS256 JWT on the host using `sops-nix`-decrypted `githubPrivateKeyFile` and exchanges it for a 1-hour, single-repository token (`contents: write`, `pull_requests: write`, `issues: write`; `workflows` explicitly omitted).
    - `agent-dispatch-once.sh` serializes runs with `flock`, boots the VM as unprivileged user `agent-vm` inside a `systemd-run` scope (`MemoryMax`, `CPUQuota`, `RuntimeMaxSec`), and wipes `/run/agent-dispatcher/current-job` on exit.
-3. **Zero-Trust Egress ([isolation.nft](../../modules/services/agent-dispatcher/isolation.nft)):**
-   - Dedicated `inet agent-isolation` nftables table on `br-agent` (`10.240.0.1/24` ↔ `tap-agent0` `10.240.0.2/24`).
-   - Drops all `input` from `br-agent` to the host, drops IPv6 and all private/link-local/CGNAT IPv4 ranges in `forward`, and only allows + masquerades public DNS (`1.1.1.1`, `9.9.9.9`) and TCP `22, 80, 443` + UDP `123`.
+3. **Zero-Trust Egress & Active Containment ([isolation.nft](../../modules/services/agent-dispatcher/isolation.nft)):**
+   - Dedicated `inet agent-isolation` nftables table on `br-agent` (`10.240.0.1/24`), hardened by a dedicated logging DNS forwarder (`dnsmasq --nftset` populating `allowed_v4`), NAT redirect for hardcoded port `53` traffic, per-slot egress byte quotas (`slot<N>_egress`), and TCP `22` removed from `forward`.
+   - `mitmdump` inspection proxy (`agent-dispatcher-proxy`, isolated under `agent-proxy` UID with SSRF output rules) enforces hostname allowlists, bounded gzip/deflate decoding, high-entropy external body checks, strict GitHub path pinning, pinned-IP DNS-rebinding defense, and Secretless Guest credential swapping for GitHub/LLM tokens.
+   - `agent-dispatcher-killswitch` exposes Prometheus metrics and executes per-slot containment (`@kill_src`, `conntrack -D`, `tap` down, parallel token revocation, `SIGKILL`, redacted incident logs in tmpfs by default). `agent-dispatch-once` relabels killed runs `agent-killed-policy`.
    - `agent-dispatch-once` fails closed if `inet agent-isolation` is not loaded.
 
 ### Consequences

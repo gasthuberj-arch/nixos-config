@@ -8,11 +8,13 @@
 #
 # Environment (set by the NixOS module):
 #   ORB_SLOTS_JSON   {"<N>": {launcher, slotDir, jobDir, workspaceDir,
-#                    stateDir, vsockSocket}}, generated from the evaluated
-#                    slot VMs (agentWorker.derived), the only source of
-#                    per-slot paths
+#                    stateDir, vsockSocket, ip, tapId}}, generated from the
+#                    evaluated slot VMs (agentWorker.derived), the only source
+#                    of per-slot paths
 #   ORB_RUN_DIR      lock + results of finished orbs (tmpfs)
 #   ORB_STATE_ROOT   state/, ssh/, agy-cred/ (persistent)
+#   AGENT_RUN_DIR    host-only security metadata (slots/, proxy-secrets/, kill-reasons/)
+#   PROXY_USER MONITORING_ENABLED PROXY_ENABLED SECRETLESS_GUEST PROXY_CA_CERT_FILE
 #   ZFS_PARENT ZFS_QUOTA VM_USER VM_UID VM_GID MEMORY_MAX CPU_QUOTA
 #   TIMEOUT_SECONDS GITHUB_APP(0|1) AGY_REPOS LLM_API_KEY_FILE
 #   LLM_API_KEY_ENV SSH_PROXY (systemd-ssh-proxy)
@@ -38,6 +40,12 @@ EOF
 }
 
 RUN=$ORB_RUN_DIR
+SEC_RUN=${AGENT_RUN_DIR:-/run/agent-dispatcher}
+PROXY_USER=${PROXY_USER:-agent-proxy}
+MONITORING_ENABLED=${MONITORING_ENABLED:-false}
+PROXY_ENABLED=${PROXY_ENABLED:-false}
+SECRETLESS_GUEST=${SECRETLESS_GUEST:-false}
+PROXY_CA_CERT_FILE=${PROXY_CA_CERT_FILE:-}
 STATE=$ORB_STATE_ROOT/state
 SSH_KEY=$ORB_STATE_ROOT/ssh/id_ed25519
 AGY_CRED=$ORB_STATE_ROOT/agy-cred
@@ -100,18 +108,31 @@ unit_alive() {
 # Release everything a running orb holds on the host. Idempotent; also the
 # recovery path for entries left "running" by a host reboot or a crash.
 finalize_locked() {
-  local id=$1 slot job ws f
+  local id=$1 slot job ws f ip tap
   exists "$id" || return 0
   slot=$(get "$id" slot)
   if [[ -n "$slot" ]]; then
     job=$(slot_get "$slot" jobDir)
     ws=$(slot_get "$slot" workspaceDir)
-    # Keep the batch result for `orb wait`; everything else (tokens!) goes.
-    if [[ -e "$job/status" || -e "$job/pr_url" || -e "$job/clarification.md" ]]; then
+    ip=$(slot_get "$slot" ip)
+    tap=$(slot_get "$slot" tapId)
+    # Keep the batch result and kill reason for `orb wait`; everything else (tokens!) goes.
+    if [[ -e "$job/status" || -e "$job/pr_url" || -e "$job/clarification.md" || -f "$SEC_RUN/kill-reasons/$id.json" ]]; then
       install -d -m 0700 "$RESULTS/$id"
       for f in status pr_url clarification.md; do
         if [[ -f "$job/$f" ]]; then cp "$job/$f" "$RESULTS/$id/$f"; fi
       done
+      if [[ -f "$SEC_RUN/kill-reasons/$id.json" ]]; then
+        cp "$SEC_RUN/kill-reasons/$id.json" "$RESULTS/$id/kill_reason.json"
+        rm -f "$SEC_RUN/kill-reasons/$id.json"
+      fi
+    fi
+    rm -f "$SEC_RUN/slots/slot${slot}.json" "$SEC_RUN/proxy-secrets/slot${slot}.json"
+    if [[ -n "$ip" ]]; then
+      nft delete element inet agent-isolation kill_src "{ $ip }" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$tap" ]]; then
+      ip link set "$tap" up >/dev/null 2>&1 || true
     fi
     if [[ -d "$job" ]]; then find "$job" -mindepth 1 -delete; fi
     if [[ -d "$(slot_get "$slot" stateDir)" ]]; then
@@ -204,21 +225,47 @@ agy_repo_allowed() {
   return 1
 }
 
+# write_proxy_json FILE: stdin -> FILE (0640, root:PROXY_USER) via rename.
+write_proxy_json() {
+  local tmp
+  install -d -m 0750 -o root -g "$PROXY_USER" "$(dirname "$1")"
+  tmp=$(mktemp "$(dirname "$1")/.tmp.XXXXXX")
+  cat >"$tmp"
+  chown "root:$PROXY_USER" "$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$1"
+}
+
 # prepare_slot ID SLOT [SPEC ISSUE TITLE DRY_RUN]: slot dirs, workspace
 # mount and job files for orb ID. A SPEC makes it a batch job.
 prepare_slot() {
   local id=$1 slot=$2 spec=${3:-} issue=${4:-} title=${5:-} dry_run=${6:-false}
-  local repo branch job ws vm mode=interactive new_ds=0 token agy_src
+  local repo branch job ws vm ip tap mode=interactive new_ds=0 token="" agy_src
+  local run_id gh_canary="" llm_canary="" llm_real=""
   [[ -z "$spec" ]] || mode="batch"
   repo=$(get "$id" repo)
   branch=$(get "$id" branch)
   job=$(slot_get "$slot" jobDir)
   ws=$(slot_get "$slot" workspaceDir)
   vm=$(slot_get "$slot" stateDir)
+  ip=$(slot_get "$slot" ip)
+  tap=$(slot_get "$slot" tapId)
 
   install -d -m 0755 "$(dirname "$(slot_get "$slot" slotDir)")"
   install -d -m 0700 -o "$VM_USER" -g "$VM_USER" "$(slot_get "$slot" slotDir)" "$job" "$ws" "$vm"
   find "$job" "$vm" -mindepth 1 -delete
+
+  # Reset only this slot's containment state before booting.
+  rm -f "$SEC_RUN/kill-reasons/$id.json"
+  if [[ "$MONITORING_ENABLED" == true ]]; then
+    if [[ -n "$ip" ]]; then
+      nft delete element inet agent-isolation kill_src "{ $ip }" >/dev/null 2>&1 || true
+    fi
+    nft reset quota inet agent-isolation "slot${slot}_egress" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$tap" ]]; then
+    ip link set "$tap" up >/dev/null 2>&1 || true
+  fi
 
   if mountpoint -q "$ws"; then die "slot $slot workspace is still mounted"; fi
   if ! ds_exists "$ZFS_PARENT/$id"; then
@@ -231,6 +278,8 @@ prepare_slot() {
     chmod 0700 "$ws"
   fi
 
+  run_id="${id}-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 4)"
+
   jq -n --arg id "$id" --arg repo "$repo" --arg branch "$branch" \
     --arg mode "$mode" --arg issue "$issue" --arg title "$title" \
     --argjson dry "$dry_run" --arg env "$LLM_API_KEY_ENV" \
@@ -240,8 +289,17 @@ prepare_slot() {
     >"$job/orb.json"
   write_secret "$job/authorized_keys" <"$SSH_KEY.pub"
 
+  if [[ "$PROXY_ENABLED" == true && -n "$PROXY_CA_CERT_FILE" && -s "$PROXY_CA_CERT_FILE" ]]; then
+    install -m 0444 -o "$VM_USER" -g "$VM_USER" "$PROXY_CA_CERT_FILE" "$job/proxy-ca.pem"
+  fi
+
   if token=$(mint_token "$repo"); then
-    printf '%s' "$token" | write_secret "$job/github_token"
+    if [[ "$PROXY_ENABLED" == true && "$SECRETLESS_GUEST" == true ]]; then
+      gh_canary="ghs_orb_canary_$(openssl rand -hex 16)"
+      printf '%s' "$gh_canary" | write_secret "$job/github_token"
+    else
+      printf '%s' "$token" | write_secret "$job/github_token"
+    fi
   elif [[ "$GITHUB_APP" == 1 ]]; then
     [[ "$mode" == batch ]] && die "cannot mint a GitHub token for $repo"
     echo "orb: warning: cannot mint a GitHub token for $repo; orb has no push access" >&2
@@ -262,10 +320,46 @@ prepare_slot() {
 
   if [[ "$mode" == batch ]]; then
     install -m 0400 -o "$VM_USER" -g "$VM_USER" "$spec" "$job/spec.md"
-    if [[ -n "$LLM_API_KEY_FILE" ]]; then
-      write_secret "$job/llm_api_key" <"$LLM_API_KEY_FILE"
+    if [[ -n "$LLM_API_KEY_FILE" && -r "$LLM_API_KEY_FILE" ]]; then
+      llm_real=$(<"$LLM_API_KEY_FILE")
+      if [[ "$PROXY_ENABLED" == true && "$SECRETLESS_GUEST" == true ]]; then
+        llm_canary="sk-orb-canary_$(openssl rand -hex 16)"
+        printf '%s' "$llm_canary" | write_secret "$job/llm_api_key"
+      else
+        printf '%s' "$llm_real" | write_secret "$job/llm_api_key"
+      fi
     fi
   fi
+
+  if [[ "$PROXY_ENABLED" == true && "$SECRETLESS_GUEST" == true ]]; then
+    jq -n \
+      --arg run_id "$run_id" \
+      --arg repo "$repo" \
+      --arg gh_ph "$gh_canary" \
+      --arg gh_real "$token" \
+      --arg llm_ph "$llm_canary" \
+      --arg llm_real "$llm_real" \
+      '{run_id: $run_id, repo: $repo,
+        github_placeholder: $gh_ph, github_token: $gh_real,
+        llm_placeholder: $llm_ph, llm_api_key: $llm_real}' |
+      write_proxy_json "$SEC_RUN/proxy-secrets/slot${slot}.json"
+  fi
+
+  jq -n \
+    --arg run_id "$run_id" \
+    --arg orb_id "$id" \
+    --arg unit "orb-$id.service" \
+    --argjson slot "$slot" \
+    --arg ip "$ip" \
+    --arg tap "$tap" \
+    --arg repo "$repo" \
+    --arg mode "$mode" \
+    --arg issue "$issue" \
+    '{run_id: $run_id, orb_id: $orb_id, unit: $unit, slot: $slot,
+      ip: $ip, tap: $tap, repo: $repo, mode: $mode,
+      issue: (if $issue == "" then null else ($issue | tonumber) end)}' |
+    write_proxy_json "$SEC_RUN/slots/slot${slot}.json"
+
   chown "$VM_USER:$VM_USER" "$job/orb.json"
   chmod 0400 "$job/orb.json"
 }
@@ -489,20 +583,25 @@ cmd_attach() {
 }
 
 cmd_wait() {
-  local id=${1:?usage: orb wait ID}
+  local id=${1:?usage: orb wait ID} kr_json="null"
   exists "$id" || die "no such orb: $id"
   while unit_alive "$id"; do sleep 5; done
   reconcile
+  if [[ -f "$RESULTS/$id/kill_reason.json" ]]; then
+    kr_json=$(cat "$RESULTS/$id/kill_reason.json")
+  fi
   jq -n --arg s "$(cat "$RESULTS/$id/status" 2>/dev/null || true)" \
     --arg p "$(cat "$RESULTS/$id/pr_url" 2>/dev/null || true)" \
     --arg c "$(cat "$RESULTS/$id/clarification.md" 2>/dev/null || true)" \
+    --argjson kr "$kr_json" \
     '{status: (if $s == "" then null else ($s | rtrimstr("\n")) end),
       pr_url: (if $p == "" then null else ($p | rtrimstr("\n")) end),
-      clarification: (if $c == "" then null else ($c | rtrimstr("\n")) end)}'
+      clarification: (if $c == "" then null else ($c | rtrimstr("\n")) end),
+      kill_reason: $kr}'
 }
 
 cmd_refresh_tokens() {
-  local f id repo slot token
+  local f id repo slot token sec_file
   [[ "$GITHUB_APP" == 1 ]] || return 0
   for f in "$STATE"/*.json; do
     id=$(basename "$f" .json)
@@ -517,7 +616,16 @@ cmd_refresh_tokens() {
     # The orb may have stopped while we were minting; never write a token
     # into a slot that is now free or belongs to another orb.
     if is_running "$id" && [[ "$(get "$id" slot)" == "$slot" ]]; then
-      printf '%s' "$token" | write_secret "$(slot_get "$slot" jobDir)/github_token"
+      if [[ "$PROXY_ENABLED" == true && "$SECRETLESS_GUEST" == true ]]; then
+        sec_file="$SEC_RUN/proxy-secrets/slot${slot}.json"
+        if [[ -f "$sec_file" ]]; then
+          jq --arg t "$token" '.github_token = $t' "$sec_file" | write_proxy_json "$sec_file"
+        else
+          echo "orb: warning: missing $sec_file for secretless orb $id; keeping guest canary intact" >&2
+        fi
+      else
+        printf '%s' "$token" | write_secret "$(slot_get "$slot" jobDir)/github_token"
+      fi
     fi
     unlock
   done

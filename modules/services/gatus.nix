@@ -100,6 +100,15 @@ with lib; let
         interval = "1m";
         conditions = ["[STATUS] < 400"];
       }
+    ]
+    ++ optionals (config.homelab.services.imap-archive.enable or false) [
+      {
+        name = "IMAP Archive";
+        group = "Productivity";
+        url = "tls://${config.homelab.services.imap-archive.lanSubdomain}.${caddyCfg.domain}:993";
+        interval = "1m";
+        conditions = ["[CONNECTED] == true"];
+      }
     ];
 in {
   options.homelab.services.gatus = {

@@ -336,6 +336,9 @@ All three must exit 0 cleanly (`alejandra`, `deadnix`, `statix`, `gitleaks`, `sh
 
 ### Phase 3: Zero-Data-Loss Thunderbird + GMX FreeMail Cutover
 
+> [!NOTE]
+> Phase 1 and Phase 2 above are implemented and deployed (protecting `/home/johannes`, including `~/.thunderbird`). For Phase 3, if you want two-way email archive sync across both `personal-laptop` and your mobile phone instead of laptop-only Local Folders, follow [homelab-imap-archive.md](./homelab-imap-archive.md) instead.
+
 Follow strictly in order (**Copy → Backup → Verify → Delete**):
 
 1. **Configure Thunderbird `Local Folders` as Maildir** (before archiving):

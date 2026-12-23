@@ -35,6 +35,7 @@
     ../../modules/services/gpu-power.nix
     ../../modules/services/agent-dispatcher.nix
     ../../modules/services/restic-server.nix
+    ../../modules/services/imap-archive.nix
   ];
 
   # --- ZFS Boot & Pool Hardware Configuration ---
@@ -123,6 +124,7 @@
       "headscale.homelab.lan"
       "status.homelab.lan"
       "backup.homelab.lan"
+      "imap.homelab.lan"
     ];
   };
 
@@ -212,6 +214,16 @@
         repository = "/backups/restic/personal-laptop";
         passwordFile = config.sops.secrets."restic/personal_laptop_password".path;
       };
+    };
+
+    # Self-hosted Dovecot 2.4 IMAPS email archive (NVMe /persist + daily SATA Restic backup)
+    imap-archive = {
+      enable = true;
+      user = "johannes";
+      tailscaleDomain = "homelab-1.taila115fc.ts.net";
+      lanSubdomain = "imap";
+      passwdFile = config.sops.secrets."dovecot/passwd".path;
+      backup.passwordFile = config.sops.secrets."restic/homelab_mail_password".path;
     };
 
     # Automatic HDD Spindown for SATA RAIDZ1 cold storage
@@ -332,6 +344,14 @@
       "restic/personal_laptop_password" = {
         owner = "restic";
         group = "restic";
+        mode = "0400";
+      };
+      "dovecot/passwd" = {
+        owner = "dovecot2";
+        group = "dovecot2";
+        mode = "0400";
+      };
+      "restic/homelab_mail_password" = {
         mode = "0400";
       };
     };

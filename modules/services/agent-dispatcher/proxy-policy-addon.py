@@ -19,6 +19,7 @@ import re
 import socket
 import sys
 import threading
+import types
 from typing import Any
 import urllib.parse
 import zlib
@@ -171,6 +172,14 @@ def decode_request_body(
         except Exception as exc:  # noqa: BLE001
             return None, f"Failed to decode Content-Encoding '{enc}': {exc}"
     return data, ""
+
+
+# mitmdump executes addon scripts without registering __name__ in sys.modules;
+# Python 3.13 @dataclass with `from __future__ import annotations` requires it.
+if __name__ not in sys.modules:
+    _addon_mod = types.ModuleType(__name__)
+    _addon_mod.__dict__.update(globals())
+    sys.modules[__name__] = _addon_mod
 
 
 @dataclass(frozen=True)

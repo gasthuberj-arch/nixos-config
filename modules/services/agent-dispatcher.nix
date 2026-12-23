@@ -660,6 +660,7 @@ in {
               "${pkgs.dnsmasq}/bin/dnsmasq"
               "--keep-in-foreground"
               "--interface=${bridge}"
+              "--except-interface=lo"
               "--bind-interfaces"
               "--listen-address=${bridgeIp}"
               "--port=${toString cfg.monitoring.dnsPort}"

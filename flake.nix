@@ -183,7 +183,7 @@
       homelab = nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = {
-          inherit inputs pkgs-unstable;
+          inherit inputs pkgs-unstable self;
         };
         modules = [
           # Disk configuration

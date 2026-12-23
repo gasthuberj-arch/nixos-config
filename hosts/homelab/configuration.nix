@@ -3,6 +3,7 @@
   lib,
   pkgs,
   inputs,
+  self,
   ...
 }: {
   imports = [
@@ -320,9 +321,10 @@
   # Allow Atuin to read user config from ~/.config/atuin instead of forcing /etc/atuin
   environment.variables.ATUIN_CONFIG_DIR = lib.mkForce null;
 
-  # System monitoring
+  # Host packages
   environment.systemPackages = [
     (pkgs.btop.override {rocmSupport = true;})
+    self.packages.${pkgs.stdenv.hostPlatform.system}.google-colab-cli
   ];
 
   # Authorized SSH keys for homelab

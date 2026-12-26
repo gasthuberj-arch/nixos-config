@@ -13,6 +13,7 @@
   home.stateVersion = "25.11";
 
   home.packages = with pkgs; [
+    (google-cloud-sdk.withExtraComponents [google-cloud-sdk.components.gke-gcloud-auth-plugin])
     self.packages.${pkgs.stdenv.hostPlatform.system}.google-colab-cli
     moonlight-qt
     signal-desktop

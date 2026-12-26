@@ -342,6 +342,7 @@
   # Host packages
   environment.systemPackages = [
     (pkgs.btop.override {rocmSupport = true;})
+    (pkgs.google-cloud-sdk.withExtraComponents [pkgs.google-cloud-sdk.components.gke-gcloud-auth-plugin])
     self.packages.${pkgs.stdenv.hostPlatform.system}.google-colab-cli
   ];
 

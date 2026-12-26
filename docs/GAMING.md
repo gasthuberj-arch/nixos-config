@@ -1,14 +1,14 @@
 # Gaming Setup Guide
 
-This document describes the gaming and game streaming configuration for the homelab server.
+This document describes the gaming and game streaming configuration shared across `homelab` (full gaming stack, emulators, and Sunshine streaming) and `personal-laptop` (Heroic Games Launcher for Epic Games Store, GOG, and Amazon).
 
 ## Overview
 
-The gaming module provides:
-- **Sunshine**: Game streaming server (compatible with Moonlight clients)
-- **Steam & Proton**: Native PC gaming with Proton-GE compatibility layer and GameScope
-- **Heroic Games Launcher**: Native support for GOG and Epic Games Store libraries
-- **Emulators**: Full collection of console emulators (Switch, PS3, PS2, Wii U, GameCube/Wii)
+The gaming module (`modules/services/gaming.nix`) provides:
+- **Sunshine**: Game streaming server (compatible with Moonlight clients) — enabled on `homelab`
+- **Steam & Proton**: Native PC gaming with Proton-GE compatibility layer and GameScope — enabled on `homelab`
+- **Heroic Games Launcher**: Native support for Epic Games Store, GOG, and Amazon libraries — enabled on `homelab` and `personal-laptop`
+- **Emulators**: Full collection of console emulators (Switch, PS3, PS2, Wii U, GameCube/Wii) — enabled on `homelab`
 - **Controller Support**: Seamless pairing for Xbox (xpadneo), PlayStation, Switch Pro, and 8BitDo gamepads
 - **Performance Tools**: GameMode, MangoHud overlay, and 32-bit graphics acceleration
 
@@ -21,7 +21,7 @@ Sunshine is a self-hosted game streaming server that works with Moonlight client
 Located in `modules/services/gaming.nix`:
 
 ```nix
-services.gaming.sunshine = {
+homelab.services.gaming.sunshine = {
   enable = true;
   openFirewall = true;
 };
@@ -128,7 +128,7 @@ The following emulators are installed and configured:
 Edit `hosts/homelab/configuration.nix`:
 
 ```nix
-services.gaming.emulators = {
+homelab.services.gaming.emulators = {
   enable = true;
   retroarch = true;     # Set to false to disable
   dolphin = true;
@@ -144,13 +144,13 @@ services.gaming.emulators = {
 ### Disable Game Streaming
 
 ```nix
-services.gaming.sunshine.enable = false;
+homelab.services.gaming.sunshine.enable = false;
 ```
 
 ### Disable All Gaming Features
 
 ```nix
-services.gaming.enable = false;
+homelab.services.gaming.enable = false;
 ```
 
 ## Performance Optimization
@@ -276,7 +276,7 @@ If you wish to use DuckStation, you must:
 1. Understand and accept the license terms
 2. Enable it explicitly in your configuration:
    ```nix
-   services.gaming.emulators.duckstation = true;
+   homelab.services.gaming.emulators.duckstation = true;
    ```
 
 **Recommended alternatives for PS1 emulation:**
@@ -293,8 +293,23 @@ Steam is pre-configured with:
 - **Remote Play Ports**: Firewall rules for local Steam streaming.
 
 ### GOG & Epic Games (Heroic Launcher)
-- **Heroic Games Launcher** (`heroic`) is pre-installed for playing games purchased on GOG or Epic Games Store (such as *The Witcher 3: Wild Hunt*).
+- **Heroic Games Launcher** (`heroic`) is installed on both `homelab` and `personal-laptop` (controlled via `homelab.services.gaming.heroic.enable`).
 - **ProtonUp-Qt** (`protonup-qt`) is installed to manage GE-Proton and Wine runners with a simple GUI.
+- **Steam Linux Runtime 4** (`steamrt4`) is managed declaratively by `pkgs/steamrt4.nix` and materialized for `umu-launcher` by `umu-steamrt4.service` (`~/.local/share/umu/steamrt4`).
+
+#### Claiming & Playing Epic Games Store Free Games
+1. **Sign in to Epic Games**: Open Heroic, go to **Manage Accounts** (or **Stores → Epic Games**), and sign in with your Epic account.
+2. **Claim weekly / holiday free games**:
+   - Inside Heroic, open **Stores → Epic Store** and claim the featured free game(s), **or**
+   - Claim them in Firefox/Chrome at `https://store.epicgames.com/free-games`.
+   - Claimed games appear automatically in Heroic's **Library** on both `homelab` and `personal-laptop` after refreshing.
+3. **Install a Proton runner**: Open Heroic → **Wine Manager** (or use `protonup-qt`) and download the latest **GE-Proton**. Heroic automatically pairs it with the Nix-managed `steamrt4` runtime via `umu-launcher`.
+4. **Game install path**:
+   - On **`personal-laptop`**, set **Settings → Default Installation Path** to `/data/Games` (secondary 2TB NVMe, pre-created via `systemd.tmpfiles.rules`).
+   - `~/Games`, `~/.local/share/umu`, `~/.config/heroic/tools`, and Heroic's Electron caches are excluded from Restic backups in `modules/services/restic-backup.nix`, while Heroic's lightweight settings and store metadata under `~/.config/heroic/` remain backed up.
+5. **Controller handling**:
+   - On `homelab` (`sunshine.enable = true`), Heroic's wrapper sets `PROTON_PREFER_SDL=1` and `SDL_JOYSTICK_HIDAPI=0` so Sunshine's virtual Xbox gamepad routes cleanly through evdev.
+   - On `personal-laptop` (`sunshine.enable = false`), native HIDAPI remains enabled for directly connected USB/Bluetooth controllers.
 
 ### Performance & HUD (MangoHud + GameMode)
 - **GameMode**: Automatically optimizes CPU governors and process priority during gameplay.

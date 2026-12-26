@@ -7,6 +7,21 @@
 with lib; let
   cfg = config.homelab.services.gaming;
   steamrt4 = pkgs.callPackage ../../pkgs/steamrt4.nix {};
+  heroicPkg = pkgs.heroic.override {
+    extraLibraries = p: [p.SDL2];
+    extraEnv =
+      {
+        UMU_RUNTIME_UPDATE = "0";
+        PRESSURE_VESSEL_VARIABLE_DIR = "/home/${cfg.user}/.local/share/umu/steamrt4-var";
+      }
+      // optionalAttrs cfg.sunshine.enable {
+        # Sunshine's virtual BLE Xbox Series gamepad (045e:0b13) is PID-spoofed to 045e:028e
+        # by xpadneo, breaking SDL3 HIDAPI parsing on /dev/hidraw*. Force Proton + SDL onto
+        # Linux evdev (/dev/input/event*), where xpadneo decodes reports cleanly.
+        PROTON_PREFER_SDL = "1";
+        SDL_JOYSTICK_HIDAPI = "0";
+      };
+  };
 
   # Helper to reduce repetition for emulator options
   mkEmulator = name: desc: {
@@ -59,6 +74,14 @@ in {
         type = types.bool;
         default = false;
         description = "PS1 emulator (Non-commercial license)";
+      };
+    };
+
+    heroic = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable Heroic Games Launcher (Epic Games Store, GOG, Amazon) with Nix-managed steamrt4 for umu-launcher.";
       };
     };
 
@@ -129,9 +152,11 @@ in {
       openFirewall = cfg.sunshine.openFirewall;
     };
 
-    security.wrappers.sunshine.capabilities = mkIf cfg.sunshine.enable (lib.mkForce "cap_sys_admin,cap_sys_nice+p");
+    security.wrappers = mkIf cfg.sunshine.enable {
+      sunshine.capabilities = lib.mkForce "cap_sys_admin,cap_sys_nice+p";
+    };
 
-    users.users.${cfg.user}.extraGroups = ["uinput"];
+    users.users.${cfg.user}.extraGroups = optional cfg.sunshine.enable "uinput";
 
     # --- Workload Containment & Persistent State ---
     homelab.persistence.directories = optional cfg.sunshine.enable "/var/lib/sunshine";
@@ -164,7 +189,7 @@ in {
         };
     };
 
-    systemd.user.services.umu-steamrt4 = {
+    systemd.user.services.umu-steamrt4 = mkIf cfg.heroic.enable {
       description = "Link Nix-managed Steam Linux Runtime 4 for umu-launcher";
       wantedBy = ["default.target"];
       unitConfig.ConditionUser = cfg.user;
@@ -199,19 +224,8 @@ in {
       [
         mangohud
         protonup-qt
-        (heroic.override {
-          extraLibraries = p: [p.SDL2];
-          extraEnv = {
-            UMU_RUNTIME_UPDATE = "0";
-            PRESSURE_VESSEL_VARIABLE_DIR = "/home/${cfg.user}/.local/share/umu/steamrt4-var";
-            # Sunshine's virtual BLE Xbox Series gamepad (045e:0b13) is PID-spoofed to 045e:028e
-            # by xpadneo, breaking SDL3 HIDAPI parsing on /dev/hidraw*. Force Proton + SDL onto
-            # Linux evdev (/dev/input/event*), where xpadneo decodes reports cleanly.
-            PROTON_PREFER_SDL = "1";
-            SDL_JOYSTICK_HIDAPI = "0";
-          };
-        })
       ]
+      ++ (optional cfg.heroic.enable heroicPkg)
       ++ (optional cfg.sunshine.enable sunshine)
       ++ (optionals cfg.emulators.enable (
         (optional cfg.emulators.retroarch retroarch)

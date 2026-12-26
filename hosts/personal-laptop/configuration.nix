@@ -10,6 +10,7 @@
     ../../modules/desktop/hyprland.nix
     ../../modules/desktop/greetd.nix
     ../../modules/profiles/dev-workstation.nix
+    ../../modules/services/gaming.nix
     ../../modules/services/restic-backup.nix
   ];
 
@@ -77,7 +78,17 @@
 
   systemd.tmpfiles.rules = [
     "d /data 0755 johannes users -"
+    "d /data/Games 0755 johannes users -"
   ];
+
+  # Local PC gaming via Heroic Games Launcher (Epic Games Store / GOG / Amazon)
+  homelab.services.gaming = {
+    enable = true;
+    heroic.enable = true;
+    steam.enable = false;
+    sunshine.enable = false;
+    emulators.enable = false;
+  };
 
   # Daily encrypted Restic backup of /home/johannes to homelab over Tailscale
   homelab.services.restic-backup = {

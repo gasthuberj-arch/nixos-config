@@ -9,6 +9,138 @@
 }:
 with lib; let
   cfg = config.homelab.services.grafana;
+  textfileCollectorEnabled = cfg.prometheus.enable && cfg.exporters.node;
+  textfileDir = "/run/node-exporter-textfile";
+
+  mkThresholdAlert = {
+    uid,
+    title,
+    summary,
+    description,
+    expr,
+    threshold,
+    forDuration ? "0s",
+    severity ? "warning",
+    service,
+  }: {
+    inherit uid title;
+    for = forDuration;
+    condition = "B";
+    noDataState = "OK";
+    execErrState = "Alerting";
+    annotations = {
+      inherit summary description;
+    };
+    labels = {
+      inherit severity service;
+    };
+    data = [
+      {
+        refId = "A";
+        datasourceUid = "prometheus";
+        relativeTimeRange = {
+          from = 300;
+          to = 0;
+        };
+        model = {
+          inherit expr;
+          instant = true;
+          refId = "A";
+        };
+      }
+      {
+        refId = "B";
+        datasourceUid = "__expr__";
+        relativeTimeRange = {
+          from = 300;
+          to = 0;
+        };
+        model = {
+          type = "threshold";
+          expression = "A";
+          refId = "B";
+          conditions = [
+            {
+              evaluator = {
+                type = "gt";
+                params = [threshold];
+              };
+              operator = {
+                type = "and";
+              };
+              reducer = {
+                type = "last";
+                params = [];
+              };
+            }
+          ];
+        };
+      }
+    ];
+  };
+
+  agentDispatcherAlerts =
+    optionals (
+      (config.homelab.services.agentDispatcher.enable or false)
+      && (config.homelab.services.agentDispatcher.monitoring.enable or false)
+    ) [
+      {
+        orgId = 1;
+        name = "agent-dispatcher-security";
+        folder = "Security";
+        interval = "1m";
+        rules = [
+          (mkThresholdAlert {
+            uid = "agent-vm-kill-switch-triggered";
+            title = "Agent orb kill-switch triggered";
+            summary = "Automated agent orb kill-switch fired";
+            description = "One or more agent orbs triggered host security containment (increase(agent_vm_kill_switch_triggers_total[5m]) > 0). Inspect kill-reasons and incident logs on homelab.";
+            expr = "sum(increase(agent_vm_kill_switch_triggers_total[5m]))";
+            threshold = 0;
+            forDuration = "0s";
+            severity = "critical";
+            service = "agent-dispatcher";
+          })
+        ];
+      }
+    ];
+
+  dealscoutRelayAlerts =
+    optionals (
+      (config.homelab.services.dealscout-relay.enable or false)
+      && textfileCollectorEnabled
+    ) [
+      {
+        orgId = 1;
+        name = "dealscout-relay";
+        folder = "Services";
+        interval = "1m";
+        rules = [
+          (mkThresholdAlert {
+            uid = "dealscout-relay-feed-failing";
+            title = "DealScout relay feed failing";
+            summary = "DealScout RSS relay feed {{ $labels.slug }} has 3+ consecutive failures";
+            description = "Feed {{ $labels.slug }} has failed 3 or more consecutive checks or ingests. Inspect journald logs for dealscout-relay.service.";
+            expr = "dealscout_relay_feed_consecutive_failures";
+            threshold = 2;
+            forDuration = "15m";
+            service = "dealscout-relay";
+          })
+          (mkThresholdAlert {
+            uid = "dealscout-relay-feed-blocked";
+            title = "DealScout relay feed blocked (403/429)";
+            summary = "DealScout RSS relay feed {{ $labels.slug }} is returning 403 or 429";
+            description = "Upstream returned HTTP 403 or 429 for feed {{ $labels.slug }} and it remains in backoff or blocked. Inspect journald logs for dealscout-relay.service.";
+            expr = "(dealscout_relay_feed_last_http_status == bool 403) + (dealscout_relay_feed_last_http_status == bool 429)";
+            threshold = 0;
+            forDuration = "15m";
+            service = "dealscout-relay";
+          })
+        ];
+      }
+    ];
+
+  alertRuleGroups = agentDispatcherAlerts ++ dealscoutRelayAlerts;
 in {
   options.homelab.services.grafana = {
     enable = mkEnableOption "Grafana monitoring stack with Prometheus and Loki";
@@ -166,77 +298,9 @@ in {
           }
         ];
 
-        alerting.rules.settings = mkIf (cfg.prometheus.enable && (config.homelab.services.agentDispatcher.enable or false) && (config.homelab.services.agentDispatcher.monitoring.enable or false)) {
+        alerting.rules.settings = mkIf (cfg.prometheus.enable && alertRuleGroups != []) {
           apiVersion = 1;
-          groups = [
-            {
-              orgId = 1;
-              name = "agent-dispatcher-security";
-              folder = "Security";
-              interval = "1m";
-              rules = [
-                {
-                  uid = "agent-vm-kill-switch-triggered";
-                  title = "Agent orb kill-switch triggered";
-                  condition = "B";
-                  for = "0s";
-                  noDataState = "OK";
-                  execErrState = "Alerting";
-                  annotations = {
-                    summary = "Automated agent orb kill-switch fired";
-                    description = "One or more agent orbs triggered host security containment (increase(agent_vm_kill_switch_triggers_total[5m]) > 0). Inspect kill-reasons and incident logs on homelab.";
-                  };
-                  labels = {
-                    severity = "critical";
-                    service = "agent-dispatcher";
-                  };
-                  data = [
-                    {
-                      refId = "A";
-                      datasourceUid = "prometheus";
-                      relativeTimeRange = {
-                        from = 300;
-                        to = 0;
-                      };
-                      model = {
-                        expr = "sum(increase(agent_vm_kill_switch_triggers_total[5m]))";
-                        instant = true;
-                        refId = "A";
-                      };
-                    }
-                    {
-                      refId = "B";
-                      datasourceUid = "__expr__";
-                      relativeTimeRange = {
-                        from = 300;
-                        to = 0;
-                      };
-                      model = {
-                        type = "threshold";
-                        expression = "A";
-                        refId = "B";
-                        conditions = [
-                          {
-                            evaluator = {
-                              type = "gt";
-                              params = [0];
-                            };
-                            operator = {
-                              type = "and";
-                            };
-                            reducer = {
-                              type = "last";
-                              params = [];
-                            };
-                          }
-                        ];
-                      };
-                    }
-                  ];
-                }
-              ];
-            }
-          ];
+          groups = alertRuleGroups;
         };
       };
     };
@@ -309,19 +373,22 @@ in {
         node = mkIf cfg.exporters.node {
           enable = true;
           listenAddress = "127.0.0.1";
-          enabledCollectors = [
-            "systemd"
-            "processes"
-            "cpu"
-            "diskstats"
-            "filesystem"
-            "loadavg"
-            "meminfo"
-            "netdev"
-            "stat"
-            "time"
-            "uname"
-          ];
+          enabledCollectors =
+            [
+              "systemd"
+              "processes"
+              "cpu"
+              "diskstats"
+              "filesystem"
+              "loadavg"
+              "meminfo"
+              "netdev"
+              "stat"
+              "time"
+              "uname"
+            ]
+            ++ optional textfileCollectorEnabled "textfile";
+          extraFlags = optional textfileCollectorEnabled "--collector.textfile.directory=${textfileDir}";
         };
 
         systemd = mkIf cfg.exporters.systemd {
@@ -442,12 +509,17 @@ in {
       '';
     };
 
-    # Create directories for Grafana
-    systemd.tmpfiles.rules = [
-      "d ${cfg.dataDir} 0750 grafana grafana -"
-      "d ${cfg.dataDir}/dashboards 0750 grafana grafana -"
-      "d /persist/secrets/grafana 0700 grafana grafana -"
-    ];
+    # Shared group for services writing Prometheus node_exporter textfile metrics
+    users.groups.node-exporter-textfile = mkIf textfileCollectorEnabled {};
+
+    # Create directories for Grafana (and node_exporter textfile collector dir under /run)
+    systemd.tmpfiles.rules =
+      [
+        "d ${cfg.dataDir} 0750 grafana grafana -"
+        "d ${cfg.dataDir}/dashboards 0750 grafana grafana -"
+        "d /persist/secrets/grafana 0700 grafana grafana -"
+      ]
+      ++ optional textfileCollectorEnabled "d ${textfileDir} 2775 root node-exporter-textfile -";
 
     # Create Grafana secrets if they don't exist
     systemd.services.grafana-generate-secrets = {

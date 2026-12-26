@@ -37,6 +37,7 @@
     ../../modules/services/agent-dispatcher.nix
     ../../modules/services/restic-server.nix
     ../../modules/services/imap-archive.nix
+    ../../modules/services/dealscout-relay.nix
   ];
 
   # --- ZFS Boot & Pool Hardware Configuration ---
@@ -227,6 +228,23 @@
       backup.passwordFile = config.sops.secrets."restic/homelab_mail_password".path;
     };
 
+    # Pepper RSS feed relay to DealScout on Fly.io.
+    # Reuses existing ADMIN_BACKUP_TOKEN at /persist/secrets/dealscout/backup-token;
+    # switch tokenFile to config.sops.secrets."dealscout/admin_ingest_token".path when rotating.
+    dealscout-relay = {
+      enable = true;
+      targetBaseUrl = "https://deal-scout.fly.dev";
+      tokenFile = "/persist/secrets/dealscout/backup-token";
+      userAgent = "DealScoutBot/1.0 (+https://deal-scout.fly.dev/bot)";
+      interval = "5min";
+      feeds = {
+        mydealz = "https://www.mydealz.de/rss/alles";
+        mydealz-hot = "https://www.mydealz.de/rss/trending";
+        preisjaeger = "https://www.preisjaeger.at/rss/alle";
+        pepper-nl = "https://nl.pepper.com/rss/nieuw";
+      };
+    };
+
     # Automatic HDD Spindown for SATA RAIDZ1 cold storage
     hdd-spindown = {
       enable = true;
@@ -356,6 +374,9 @@
       "restic/homelab_mail_password" = {
         mode = "0400";
       };
+      # "dealscout/admin_ingest_token" = {
+      #   mode = "0400";
+      # };
     };
   };
 

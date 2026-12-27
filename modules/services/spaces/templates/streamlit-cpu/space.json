@@ -1,0 +1,12 @@
+{
+  "title": "__SLUG__",
+  "description": "Lightweight CPU-only Streamlit starter",
+  "sdk": "streamlit",
+  "port": 7860,
+  "gpu": "none",
+  "idle_timeout": "15m",
+  "startup_timeout": "90s",
+  "health_path": "/_stcore/health",
+  "memory_limit": "4g",
+  "mount_hf_cache": false
+}

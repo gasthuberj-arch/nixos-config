@@ -1,0 +1,15 @@
+{
+  "title": "__SLUG__",
+  "description": "Plug-and-play GGUF LLM & NVIDIA Dory looped-transformer lab (llama-server Vulkan)",
+  "sdk": "gradio",
+  "port": 7860,
+  "gpu": "vulkan",
+  "idle_timeout": "15m",
+  "startup_timeout": "120s",
+  "health_path": "/",
+  "memory_limit": "16g",
+  "mount_hf_cache": true,
+  "env": {
+    "LLAMA_CACHE": "/cache/huggingface/llama-cpp"
+  }
+}

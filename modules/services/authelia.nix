@@ -170,9 +170,12 @@ in {
               policy = "bypass";
             }
 
-            # All other services require authentication
+            # All other services require authentication (single-level wildcard
+            # plus multi-level Spaces subdomains when enabled).
             {
-              domain = ["*.${cfg.domain}"];
+              domain =
+                ["*.${cfg.domain}"]
+                ++ optional (config.homelab.services.spaces.enable or false) "*.${config.homelab.services.spaces.subdomain}.${cfg.domain}";
               policy = "one_factor";
             }
           ];

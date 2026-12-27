@@ -1,0 +1,12 @@
+{
+  "title": "__SLUG__",
+  "description": "Open-weight Image-to-Video & Text-to-Video studio (Wan2.2 / Wan2.1 via stable-diffusion.cpp Vulkan)",
+  "sdk": "gradio",
+  "port": 7860,
+  "gpu": "vulkan",
+  "idle_timeout": "20m",
+  "startup_timeout": "120s",
+  "health_path": "/",
+  "memory_limit": "24g",
+  "mount_hf_cache": true
+}

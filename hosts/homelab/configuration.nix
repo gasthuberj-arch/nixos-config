@@ -38,6 +38,7 @@
     ../../modules/services/restic-server.nix
     ../../modules/services/imap-archive.nix
     ../../modules/services/dealscout-relay.nix
+    ../../modules/services/spaces.nix
   ];
 
   # --- ZFS Boot & Pool Hardware Configuration ---
@@ -127,6 +128,7 @@
       "status.homelab.lan"
       "backup.homelab.lan"
       "imap.homelab.lan"
+      "spaces.homelab.lan"
     ];
   };
 
@@ -256,6 +258,23 @@
     gpu-power = {
       enable = true;
       user = "johannes";
+    };
+
+    # Self-hosted Hugging Face Spaces (Podman + RX 6700 XT mutex + gaming preemption)
+    spaces = {
+      enable = true;
+      subdomain = "spaces";
+      port = 7850;
+      dataDir = "/apps/spaces";
+      modelCacheDir = "/downloads/hf-cache";
+      idleTimeout = "15m";
+      rocmGfxOverride = "10.3.0";
+      users = ["johannes"];
+      gamingPriority = {
+        enable = true;
+        cooldown = "30s";
+        hookGamemode = true;
+      };
     };
 
     # Home Assistant home automation

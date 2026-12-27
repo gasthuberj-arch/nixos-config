@@ -60,6 +60,11 @@ with lib; let
       subdomain = config.homelab.services.gatus.subdomain or "status";
       enable = config.homelab.services.gatus.enable or false;
     }
+    {
+      name = "Spaces";
+      subdomain = config.homelab.services.spaces.subdomain or "spaces";
+      enable = config.homelab.services.spaces.enable or false;
+    }
   ];
 
   enabledServices = builtins.filter (s: s.enable) myServices;

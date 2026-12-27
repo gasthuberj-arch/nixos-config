@@ -151,6 +151,7 @@
         };
       };
       edge-anonymizer = self.packages.${system}.edge-anonymizer;
+      spaces-gateway = self.packages.${system}.spaces-gateway;
     };
 
     # Development shells
@@ -310,6 +311,7 @@
       antigravity = pkgs.callPackage ./pkgs/antigravity.nix {};
       agy = self.packages.x86_64-linux.antigravity;
       google-colab-cli = pkgs.callPackage ./pkgs/google-colab-cli.nix {};
+      spaces-gateway = pkgs.callPackage ./pkgs/spaces-gateway {};
       edge-anonymizer = edge-anonymizer.packages.${system}.edge-anonymizer;
       edge-anonymizer-models = edge-anonymizer.packages.${system}.models;
       edge-anonymizer-dashboard = edge-anonymizer.packages.${system}.dashboard;

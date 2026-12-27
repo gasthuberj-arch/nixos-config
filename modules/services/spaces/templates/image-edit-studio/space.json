@@ -1,0 +1,12 @@
+{
+  "title": "__SLUG__",
+  "description": "Uncensored plug-and-play image editor & T2I studio (stable-diffusion.cpp Vulkan)",
+  "sdk": "gradio",
+  "port": 7860,
+  "gpu": "vulkan",
+  "idle_timeout": "15m",
+  "startup_timeout": "120s",
+  "health_path": "/",
+  "memory_limit": "24g",
+  "mount_hf_cache": true
+}

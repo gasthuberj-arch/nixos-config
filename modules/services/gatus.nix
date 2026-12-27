@@ -109,6 +109,15 @@ with lib; let
         interval = "1m";
         conditions = ["[CONNECTED] == true"];
       }
+    ]
+    ++ optionals (config.homelab.services.spaces.enable or false) [
+      {
+        name = "Spaces";
+        group = "AI";
+        url = "http://127.0.0.1:${toString config.homelab.services.spaces.port}/healthz";
+        interval = "1m";
+        conditions = ["[STATUS] == 200"];
+      }
     ];
 in {
   options.homelab.services.gatus = {

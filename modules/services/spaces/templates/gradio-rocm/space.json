@@ -1,0 +1,12 @@
+{
+  "title": "__SLUG__",
+  "description": "PyTorch ROCm + Gradio starter for RX 6700 XT",
+  "sdk": "gradio",
+  "port": 7860,
+  "gpu": "rocm",
+  "idle_timeout": "15m",
+  "startup_timeout": "180s",
+  "health_path": "/",
+  "memory_limit": "16g",
+  "mount_hf_cache": true
+}

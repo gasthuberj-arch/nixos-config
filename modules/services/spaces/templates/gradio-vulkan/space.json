@@ -1,0 +1,12 @@
+{
+  "title": "__SLUG__",
+  "description": "Vulkan + Gradio starter for GGUF / llama.cpp workloads",
+  "sdk": "gradio",
+  "port": 7860,
+  "gpu": "vulkan",
+  "idle_timeout": "15m",
+  "startup_timeout": "120s",
+  "health_path": "/",
+  "memory_limit": "16g",
+  "mount_hf_cache": true
+}

@@ -69,6 +69,15 @@ in {
 
         echo "Searching for active GPU tasks and gaming processes..."
 
+        # Gracefully sleep any running local GPU Spaces before scanning /dev/dri and /dev/kfd
+        if command -v spaces &>/dev/null; then
+          if [ "$DRY_RUN" = true ]; then
+            echo "[DRY RUN] Would stop active GPU Spaces via: spaces sleep --all-gpu"
+          else
+            spaces sleep --all-gpu 2>/dev/null || true
+          fi
+        fi
+
         # Known gaming and emulator process patterns
         KNOWN_TARGETS=(
           retroarch dolphin-emu pcsx2 pcsx2-qt rpcs3 duckstation cemu

@@ -21,6 +21,7 @@ We use the [MADR (Markdown Architecture Decision Records)](https://adr.github.io
 | [ADR-0005](0005-ephemeral-microvm-agent-workers.md) | Ephemeral MicroVM Agent Workers (`agentDispatcher`) | Accepted | 2026-11-13 |
 | [ADR-0006](0006-persistent-agent-orbs.md) | Pausable Agent Orbs on Homelab (extends ADR-0005) | Accepted | 2026-11-25 |
 | [ADR-0007](0007-edge-video-anonymizer.md) | Zero-Persistence Edge Video Anonymizer (`edge-anonymizer`) | Accepted | 2026-12-06 |
+| [ADR-0008](0008-self-hosted-ai-spaces.md) | Self-Hosted AI Spaces on `homelab` (`spaces-gateway` + Podman) | Accepted | 2026-12-26 |
 
 ## Decision Process
 

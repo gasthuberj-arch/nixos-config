@@ -235,7 +235,13 @@ in {
   home.packages = with pkgs; [
     # AI & Agent Tooling
     self.packages.${pkgs.stdenv.hostPlatform.system}.antigravity
-    pkgs-unstable.claude-code
+    # Pinned ahead of nixos-unstable: claude-opus-5-6 first ships in 2.1.355,
+    # unstable had 2.1.347. Drop the override once unstable catches up.
+    # Refresh: curl -fsSL https://downloads.claude.ai/claude-code-releases/<ver>/manifest.zst.json
+    #   -o pkgs/claude-code/manifest.zst.json
+    (pkgs-unstable.claude-code.override {
+      manifest = lib.importJSON ../../pkgs/claude-code/manifest.zst.json;
+    })
 
     # Modern CLI toolkit
     ripgrep

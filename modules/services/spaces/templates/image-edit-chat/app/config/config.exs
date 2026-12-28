@@ -8,7 +8,7 @@ config :studio,
   sd_model_dir: "/data/sd-models",
   sd_server_port: 8368,
   sd_server_autostart: true,
-  scripts_dir: Path.expand("../scripts", __DIR__)
+  scripts_dir: Path.expand("../../scripts", __DIR__)
 
 config :studio, StudioWeb.Endpoint,
   url: [host: "localhost"],

@@ -512,7 +512,7 @@ class HfFetchTests(unittest.TestCase):
 
 
 class TestAppJsUploadBuffer(unittest.TestCase):
-    def test_upload_buffer_detaches_volatile_android_file_and_skips_oversized(self) -> None:
+    def _run_upload_buffer_harness(self, test_body: str) -> None:
         node_bin = shutil.which("node")
         if node_bin is None:
             self.skipTest("node not available to execute upload buffer DOM harness")
@@ -533,40 +533,43 @@ class TestAppJsUploadBuffer(unittest.TestCase):
 const assert = require("node:assert/strict");
 
 function makeDom() {
-  const captureListeners = [];
-  const bubbleListeners = [];
-  const doc = {
+  const captureListeners = { input: [], change: [] };
+  const bubbleListeners = { input: [], change: [] };
+  const target = {
     hidden: false,
     documentElement: {},
     querySelector: () => null,
     getElementById: () => null,
     addEventListener(type, fn, opts) {
-      if (type !== "change") return;
+      if (type !== "change" && type !== "input") return;
       const isCapture = opts === true || (opts && opts.capture === true);
-      (isCapture ? captureListeners : bubbleListeners).push(fn);
+      (isCapture ? captureListeners[type] : bubbleListeners[type]).push(fn);
     },
   };
+  function dispatch(type, input) {
+    let stopped = false;
+    const ev = {
+      type,
+      target: input,
+      bubbles: true,
+      stopImmediatePropagation() { stopped = true; },
+      stopPropagation() { stopped = true; },
+    };
+    for (const fn of captureListeners[type]) {
+      fn(ev);
+      if (stopped) return;
+    }
+    for (const fn of bubbleListeners[type]) {
+      fn(ev);
+      if (stopped) return;
+    }
+  }
   return {
-    doc,
+    doc: target,
     captureListeners,
     bubbleListeners,
-    dispatchChange(input) {
-      let stopped = false;
-      const ev = {
-        target: input,
-        bubbles: true,
-        stopImmediatePropagation() { stopped = true; },
-        stopPropagation() { stopped = true; },
-      };
-      for (const fn of captureListeners) {
-        fn(ev);
-        if (stopped) return;
-      }
-      for (const fn of bubbleListeners) {
-        fn(ev);
-        if (stopped) return;
-      }
-    },
+    dispatch,
+    dispatchChange(input) { dispatch("change", input); },
   };
 }
 
@@ -617,8 +620,17 @@ globalThis.setTimeout = (fn, ms) => {
   if (ms && ms > 1000) return origSetTimeout(fn, ms);
   return origSetTimeout(fn, 0);
 };
-""" + body + r"""
+""" + body + test_body
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"upload buffer DOM harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+        )
+        self.assertIn("HARNESS_OK", res.stdout)
 
+    def test_upload_buffer_detaches_volatile_android_file_and_skips_oversized(self) -> None:
+        self._run_upload_buffer_harness(r"""
 setupUploadBuffer(dom.doc);
 
 async function runCase(name, type, expectedType, payload) {
@@ -633,7 +645,7 @@ async function runCase(name, type, expectedType, payload) {
     connected: true,
     files: [],
     dispatchEvent(ev) {
-      if (ev.type === "change") dom.dispatchChange(input);
+      dom.dispatch(ev.type, input);
       return true;
     },
   };
@@ -654,8 +666,8 @@ async function runCase(name, type, expectedType, payload) {
   };
   input.files = [volatileFile];
 
-  dom.bubbleListeners.length = 0;
-  dom.bubbleListeners.push(async () => {
+  dom.bubbleListeners.change.length = 0;
+  dom.bubbleListeners.change.push(async () => {
     input.connected = false;
     await Promise.resolve();
     const f = input.files[0];
@@ -687,7 +699,7 @@ async function runOversizedCase() {
     dataset: {},
     files: [],
     dispatchEvent(ev) {
-      if (ev.type === "change") dom.dispatchChange(input);
+      dom.dispatch(ev.type, input);
       return true;
     },
   };
@@ -704,8 +716,8 @@ async function runOversizedCase() {
   };
   input.files = [bigFile];
 
-  dom.bubbleListeners.length = 0;
-  dom.bubbleListeners.push(() => {
+  dom.bubbleListeners.change.length = 0;
+  dom.bubbleListeners.change.push(() => {
     received = input.files[0];
     doneResolve();
   });
@@ -728,14 +740,86 @@ async function runOversizedCase() {
   console.error(err);
   process.exit(1);
 });
-"""
-        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
-        self.assertEqual(
-            res.returncode,
-            0,
-            f"upload buffer DOM harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
-        )
-        self.assertIn("HARNESS_OK", res.stdout)
+""")
+
+    def test_upload_buffer_blocks_input_event_race_before_change(self) -> None:
+        self._run_upload_buffer_harness(r"""
+setupUploadBuffer(dom.doc);
+
+(async () => {
+  const payload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+  let inputEventsSeen = 0;
+  let changeEventsSeen = 0;
+  let received = null;
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  const input = {
+    tagName: "INPUT",
+    type: "file",
+    dataset: {},
+    connected: true,
+    files: [],
+    dispatchEvent(ev) {
+      dom.dispatch(ev.type, input);
+      return true;
+    },
+  };
+
+  const volatileFile = {
+    name: "1000008441.png",
+    type: "image/png",
+    size: payload.length,
+    lastModified: 1700000000000,
+    async arrayBuffer() {
+      if (!input.connected) {
+        const err = new Error("NotReadableError");
+        err.name = "NotReadableError";
+        throw err;
+      }
+      return payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+    },
+  };
+  input.files = [volatileFile];
+
+  // Downstream LiveView-like listeners on both input and change
+  dom.bubbleListeners.input.push(() => {
+    inputEventsSeen += 1;
+  });
+  dom.bubbleListeners.change.push(async () => {
+    changeEventsSeen += 1;
+    // Simulate Android revoking the content:// URI before EntryUploader reads it
+    input.connected = false;
+    await Promise.resolve();
+    const f = input.files[0];
+    const buf = await f.arrayBuffer();
+    received = { bytes: Buffer.from(buf), file: f };
+    doneResolve();
+  });
+
+  // Simulate Brave/Chromium on Android firing input immediately before change
+  dom.dispatch("input", input);
+  dom.dispatch("change", input);
+
+  await Promise.race([
+    done,
+    new Promise((_, rej) => origSetTimeout(() => rej(new Error("timed out")), 2000)),
+  ]);
+  // Flush microtasks/timers to verify no duplicate change event arrives
+  await new Promise((r) => origSetTimeout(r, 20));
+
+  assert.equal(inputEventsSeen, 0, "downstream input listener must not receive unbuffered volatile file");
+  assert.equal(changeEventsSeen, 1, "downstream change listener must fire exactly once with buffered file");
+  assert.equal(input.dataset.studioBuffering, undefined, "studioBuffering flag must be cleared");
+  assert.equal(input.dataset.studioBuffered, undefined, "studioBuffered flag must be cleared");
+  assert.notEqual(received.file, volatileFile, "downstream must receive buffered File, not volatile original");
+  assert.deepEqual(received.bytes, payload, "buffered file bytes mismatch after revocation");
+  console.log("HARNESS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""")
 
 
 if __name__ == "__main__":

@@ -54,58 +54,71 @@ function readUploadFileWithRetry(file) {
   return attempt()
 }
 
-// Phoenix LiveView reads <input type="file"> lazily via FileReader after
-// validate_composer + allow_upload preflight, and EntryUploader.readNextChunk
-// has no onerror handler. On Android content:// URIs this can stall silently
-// at 0%. Eagerly buffer selected files into RAM in the capture phase.
-function setupUploadBuffer(doc = document) {
-  if (doc === document) {
+// Phoenix LiveView listens for both "input" and "change" on window and reads
+// <input type="file"> lazily via FileReader after validate_composer +
+// allow_upload preflight; EntryUploader.readNextChunk has no onerror handler.
+// On Android/Brave content:// URIs, "input" fires before "change" and can
+// stall silently at 0% with NotReadableError. Eagerly buffer selected files
+// into RAM in the capture phase for both events.
+function setupUploadBuffer(target = typeof window !== "undefined" ? window : document) {
+  if (typeof window !== "undefined" && (target === window || target === document)) {
     if (window.__studioUploadBufferInstalled) return
     window.__studioUploadBufferInstalled = true
   }
 
-  doc.addEventListener(
-    "change",
-    (e) => {
-      const input = e.target
-      if (!input || input.tagName !== "INPUT" || String(input.type).toLowerCase() !== "file") return
-      if (input.dataset && input.dataset.studioBuffered === "1") {
+  const onFileEvent = (e) => {
+    const input = e.target
+    if (!input || input.tagName !== "INPUT" || String(input.type).toLowerCase() !== "file") return
+
+    if (input.dataset && input.dataset.studioBuffered === "1") {
+      if (e.type === "change") {
         delete input.dataset.studioBuffered
-        return
       }
-      if (!input.files || !input.files.length || typeof DataTransfer === "undefined") return
+      return
+    }
 
-      const origFiles = Array.from(input.files)
+    if (input.dataset && input.dataset.studioBuffering === "1") {
       e.stopImmediatePropagation()
+      return
+    }
 
-      Promise.all(
-        origFiles.map((f) => {
-          if (f.size > MAX_UPLOAD_BUFFER_BYTES) return f
-          return readUploadFileWithRetry(f)
-            .then(
-              (buf) =>
-                new File([buf], f.name || "upload.png", {
-                  type: f.type || guessUploadMime(f.name),
-                  lastModified: f.lastModified || Date.now()
-                })
-            )
-            .catch(() => f)
-        })
-      ).then((buffered) => {
-        try {
-          const dt = new DataTransfer()
-          buffered.forEach((f) => dt.items.add(f))
-          input.files = dt.files
-        } catch (_err) {
-          // Leave input.files as-is if the browser rejects reassignment.
-        }
-        if (!input.dataset) input.dataset = {}
-        input.dataset.studioBuffered = "1"
-        input.dispatchEvent(new Event("change", { bubbles: true }))
+    if (!input.files || !input.files.length || typeof DataTransfer === "undefined") return
+
+    const origFiles = Array.from(input.files)
+    e.stopImmediatePropagation()
+
+    if (!input.dataset) input.dataset = {}
+    input.dataset.studioBuffering = "1"
+
+    Promise.all(
+      origFiles.map((f) => {
+        if (f.size > MAX_UPLOAD_BUFFER_BYTES) return f
+        return readUploadFileWithRetry(f)
+          .then(
+            (buf) =>
+              new File([buf], f.name || "upload.png", {
+                type: f.type || guessUploadMime(f.name),
+                lastModified: f.lastModified || Date.now()
+              })
+          )
+          .catch(() => f)
       })
-    },
-    true
-  )
+    ).then((buffered) => {
+      try {
+        const dt = new DataTransfer()
+        buffered.forEach((f) => dt.items.add(f))
+        input.files = dt.files
+      } catch (_err) {
+        // Leave input.files as-is if the browser rejects reassignment.
+      }
+      delete input.dataset.studioBuffering
+      input.dataset.studioBuffered = "1"
+      input.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+  }
+
+  target.addEventListener("input", onFileEvent, true)
+  target.addEventListener("change", onFileEvent, true)
 }
 
 const Hooks = {

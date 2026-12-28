@@ -473,7 +473,6 @@ defmodule Studio.JobRunner do
 
   defp handle_poll_response(state, active, resp) do
     raw_status = resp["status"] |> to_string() |> String.downcase()
-    progress = normalize_progress(resp["progress"])
 
     cond do
       raw_status in ["done", "completed", "succeeded"] ->
@@ -489,7 +488,7 @@ defmodule Studio.JobRunner do
         {:noreply, maybe_start_next(clear_poll_timer(%{state | active: nil}))}
 
       raw_status in ["error", "failed"] ->
-        err_msg = to_string(resp["error"] || resp["message"] || "Generation failed")
+        err_msg = format_sd_error(resp["error"], resp["message"])
 
         finish_message(state, active, %{
           "status" => "error",
@@ -501,7 +500,7 @@ defmodule Studio.JobRunner do
         {:noreply, maybe_start_next(clear_poll_timer(%{state | active: nil}))}
 
       true ->
-        stage = map_stage(raw_status)
+        {stage, progress, step, total_steps} = parse_progress(resp["progress"], raw_status)
         updated = %{active | stage: stage}
 
         if msg =
@@ -513,11 +512,20 @@ defmodule Studio.JobRunner do
           broadcast_update(state, updated.thread_id, msg)
         end
 
+        progress_payload =
+          %{stage: stage, progress: progress, rate_mbps: nil}
+          |> then(fn payload ->
+            if is_integer(step) and is_integer(total_steps) do
+              Map.merge(payload, %{step: step, total_steps: total_steps})
+            else
+              payload
+            end
+          end)
+
         Phoenix.PubSub.broadcast(
           state.pubsub,
           topic(updated.thread_id),
-          {:job_progress, updated.thread_id, updated.assistant_id,
-           %{stage: stage, progress: progress, rate_mbps: nil}}
+          {:job_progress, updated.thread_id, updated.assistant_id, progress_payload}
         )
 
         timer = Process.send_after(self(), :poll_job, state.poll_interval_ms)
@@ -683,6 +691,9 @@ defmodule Studio.JobRunner do
     end
   end
 
+  defp extract_png_bytes(%{"result" => %{} = result}, allowed_dirs),
+    do: extract_png_bytes(result, allowed_dirs)
+
   defp extract_png_bytes(%{"images" => [first | _]}, _allowed_dirs), do: decode_image_entry(first)
   defp extract_png_bytes(%{"data" => [first | _]}, _allowed_dirs), do: decode_image_entry(first)
   defp extract_png_bytes(%{"image" => img}, _allowed_dirs), do: decode_image_entry(img)
@@ -738,6 +749,37 @@ defmodule Studio.JobRunner do
   defp map_stage("running"), do: "sampling"
   defp map_stage("queued"), do: "loading"
   defp map_stage(_), do: "sampling"
+
+  defp parse_progress(%{} = prog, raw_status) do
+    stage =
+      case blank_to_nil(prog["stage"]) do
+        s when is_binary(s) -> s |> String.trim() |> String.downcase() |> map_stage()
+        _ -> map_stage(raw_status)
+      end
+
+    completed = prog["completed"]
+    total = prog["total"]
+
+    progress =
+      if is_number(completed) and completed >= 0 and is_number(total) and total > 0 do
+        (completed * 100 / total) |> round() |> max(0) |> min(100)
+      else
+        normalize_progress(prog["percent"] || prog["progress"])
+      end
+
+    {step, total_steps} =
+      if prog["unit"] == "steps" and is_number(completed) and is_number(total) and total > 0 do
+        {round(completed), round(total)}
+      else
+        {nil, nil}
+      end
+
+    {stage, progress, step, total_steps}
+  end
+
+  defp parse_progress(raw_progress, raw_status) do
+    {map_stage(raw_status), normalize_progress(raw_progress), nil, nil}
+  end
 
   defp normalize_progress(n) when is_number(n), do: n |> round() |> max(0) |> min(100)
   defp normalize_progress(_), do: 0
@@ -797,6 +839,34 @@ defmodule Studio.JobRunner do
 
   defp iso_now do
     DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+  end
+
+  defp format_sd_error(err, fallback_msg) do
+    case err do
+      %{} = map ->
+        msg = blank_to_nil(map["message"])
+        code = blank_to_nil(map["code"])
+
+        cond do
+          is_binary(msg) and is_binary(code) -> "#{msg} (#{code})"
+          is_binary(msg) -> msg
+          is_binary(code) -> code
+          true -> inspect_reason(map)
+        end
+
+      bin when is_binary(bin) ->
+        blank_to_nil(bin) || format_sd_error(nil, fallback_msg)
+
+      nil ->
+        case fallback_msg do
+          bin when is_binary(bin) -> blank_to_nil(bin) || "Generation failed"
+          nil -> "Generation failed"
+          other -> inspect_reason(other)
+        end
+
+      other ->
+        inspect_reason(other)
+    end
   end
 
   defp inspect_reason(reason) when is_binary(reason), do: reason

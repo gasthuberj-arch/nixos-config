@@ -457,6 +457,48 @@ defmodule StudioWeb.ChatLiveTest do
       assert has_element?(view, "#send-button[disabled]")
     end
 
+    test "edit-only preset shows uploading state while upload is in progress, then enables Send", %{
+      conn: conn,
+      tmp: tmp
+    } do
+      write_recipe!(tmp, "FLUX.1-Kontext-dev (Q4_K_S, Instruction Edit)")
+      {:ok, view, _html} = live(conn, ~p"/")
+
+      view
+      |> element("#preset-select")
+      |> render_change(%{"preset" => "FLUX.1-Kontext-dev (Q4_K_S, Instruction Edit)"})
+
+      upload =
+        file_input(view, "#composer-form", :reference_image, [
+          %{
+            name: "1000008444.png",
+            content: @tiny_png,
+            type: "image/png"
+          }
+        ])
+
+      html = render_upload(upload, "1000008444.png", 0)
+
+      assert html =~ "1000008444.png"
+      assert html =~ "0%"
+      assert html =~ "Uploading image…"
+      assert html =~ "Uploading…"
+      refute html =~ "New image (T2I)"
+      refute html =~ "This preset requires a reference image"
+      assert has_element?(view, "#send-button[disabled]")
+
+      render_upload(upload, "1000008444.png", 100)
+      assert has_element?(view, "#ref-chip")
+      refute has_element?(view, "#send-button[disabled]")
+
+      view
+      |> form("#composer-form", %{"prompt" => "create a pretty computer with gnu"})
+      |> render_submit()
+
+      assert_receive {:sd_submitted, _job, payload}, 1000
+      assert is_list(payload["ref_images"]) and length(payload["ref_images"]) == 1
+    end
+
     test "busy thread locks Send and sets data-busy, while other thread can queue", %{
       conn: conn,
       tmp: tmp,

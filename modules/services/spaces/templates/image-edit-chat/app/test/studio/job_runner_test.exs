@@ -697,4 +697,142 @@ defmodule Studio.JobRunnerTest do
     refute JobRunner.busy?(runner)
     assert File.ls!(Path.join(tmp, "outputs")) == []
   end
+
+  test "parses real sd-server structured progress and nested result completion", %{
+    tmp: tmp,
+    store: store,
+    dl: dl,
+    dl_topic: dl_topic,
+    sd_topic: sd_topic
+  } do
+    preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
+    write_recipe!(tmp, preset_name)
+    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+
+    poll_count = :atomics.new(1, [])
+
+    plug = fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/sdcpp/v1/img_gen"} ->
+          Req.Test.json(conn, %{"job_id" => "sdjob_real", "status" => "queued"})
+
+        {"GET", "/sdcpp/v1/jobs/sdjob_real"} ->
+          n = :atomics.add_get(poll_count, 1, 1)
+
+          if n == 1 do
+            Req.Test.json(conn, %{
+              "id" => "sdjob_real",
+              "status" => "generating",
+              "progress" => %{
+                "stage" => "sampling",
+                "completed" => 2,
+                "total" => 3,
+                "unit" => "steps"
+              }
+            })
+          else
+            Req.Test.json(conn, %{
+              "id" => "sdjob_real",
+              "status" => "completed",
+              "result" => %{
+                "output_format" => "png",
+                "images" => [
+                  %{"index" => 0, "b64_json" => Base.encode64(@tiny_png)}
+                ]
+              }
+            })
+          end
+      end
+    end
+
+    runner = :"runner_real_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {JobRunner,
+       name: runner,
+       data_dir: tmp,
+       thread_store: store,
+       downloader: dl,
+       downloader_topic: dl_topic,
+       sd_server_topic: sd_topic,
+       poll_interval_ms: 20,
+       sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false]}
+    )
+
+    {:ok, thread} = ThreadStore.create_thread(store)
+    Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thread["id"]))
+
+    assert {:ok, %{assistant_message: asst}} =
+             JobRunner.enqueue(runner, thread["id"], %{
+               "prompt" => "real sd-server shape",
+               "preset" => preset_name
+             })
+
+    assert_receive {:job_update, _, %{"status" => "sampling", "stage" => "sampling", "progress" => 67}},
+                   1500
+
+    assert_receive {:job_progress, _, asst_id,
+                    %{stage: "sampling", progress: 67, step: 2, total_steps: 3}},
+                   1500
+
+    assert asst_id == asst["id"]
+
+    assert_receive {:job_update, _, %{"status" => "done", "output_image" => rel}}, 1500
+    assert File.read!(Path.join(tmp, rel)) == @tiny_png
+  end
+
+  test "formats structured error map from failed sd-server job safely", %{
+    tmp: tmp,
+    store: store,
+    dl: dl,
+    dl_topic: dl_topic,
+    sd_topic: sd_topic
+  } do
+    preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
+    write_recipe!(tmp, preset_name)
+    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+
+    plug = fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/sdcpp/v1/img_gen"} ->
+          Req.Test.json(conn, %{"job_id" => "sdjob_fail", "status" => "queued"})
+
+        {"GET", "/sdcpp/v1/jobs/sdjob_fail"} ->
+          Req.Test.json(conn, %{
+            "id" => "sdjob_fail",
+            "status" => "failed",
+            "error" => %{"code" => "out_of_memory", "message" => "VRAM OOM"}
+          })
+      end
+    end
+
+    runner = :"runner_fail_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {JobRunner,
+       name: runner,
+       data_dir: tmp,
+       thread_store: store,
+       downloader: dl,
+       downloader_topic: dl_topic,
+       sd_server_topic: sd_topic,
+       poll_interval_ms: 20,
+       sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false]}
+    )
+
+    {:ok, thread} = ThreadStore.create_thread(store)
+    Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thread["id"]))
+
+    assert {:ok, _} =
+             JobRunner.enqueue(runner, thread["id"], %{
+               "prompt" => "oom prompt",
+               "preset" => preset_name
+             })
+
+    assert_receive {:job_update, _,
+                    %{"status" => "error", "error" => "VRAM OOM (out_of_memory)"}},
+                   1500
+
+    refute JobRunner.busy?(runner)
+  end
 end

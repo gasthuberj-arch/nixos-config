@@ -3,6 +3,110 @@ import { LiveSocket } from "phoenix_live_view"
 
 const DEFAULT_HIDDEN_TIMEOUT_MS = 5 * 60 * 1000
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000
+const MAX_UPLOAD_BUFFER_BYTES = 20 * 1024 * 1024
+const UPLOAD_RETRY_DELAYS_MS = [0, 150, 400, 800]
+const UPLOAD_EXT_MIME = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif"
+}
+
+function guessUploadMime(name) {
+  if (!name) return ""
+  const dot = name.lastIndexOf(".")
+  if (dot === -1) return ""
+  return UPLOAD_EXT_MIME[name.slice(dot).toLowerCase()] || ""
+}
+
+function readUploadFileOnce(file) {
+  if (typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer()
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error || new Error("FileReader failed"))
+    reader.readAsArrayBuffer(file)
+  })
+}
+
+function readUploadFileWithRetry(file) {
+  let idx = 0
+  function attempt() {
+    const delay = UPLOAD_RETRY_DELAYS_MS[idx]
+    idx += 1
+    return new Promise((resolve) => {
+      if (delay > 0) setTimeout(resolve, delay)
+      else resolve()
+    })
+      .then(() => readUploadFileOnce(file))
+      .catch((err) => {
+        if (idx < UPLOAD_RETRY_DELAYS_MS.length) return attempt()
+        throw err
+      })
+  }
+  return attempt()
+}
+
+// Phoenix LiveView reads <input type="file"> lazily via FileReader after
+// validate_composer + allow_upload preflight, and EntryUploader.readNextChunk
+// has no onerror handler. On Android content:// URIs this can stall silently
+// at 0%. Eagerly buffer selected files into RAM in the capture phase.
+function setupUploadBuffer(doc = document) {
+  if (doc === document) {
+    if (window.__studioUploadBufferInstalled) return
+    window.__studioUploadBufferInstalled = true
+  }
+
+  doc.addEventListener(
+    "change",
+    (e) => {
+      const input = e.target
+      if (!input || input.tagName !== "INPUT" || String(input.type).toLowerCase() !== "file") return
+      if (input.dataset && input.dataset.studioBuffered === "1") {
+        delete input.dataset.studioBuffered
+        return
+      }
+      if (!input.files || !input.files.length || typeof DataTransfer === "undefined") return
+
+      const origFiles = Array.from(input.files)
+      e.stopImmediatePropagation()
+
+      Promise.all(
+        origFiles.map((f) => {
+          if (f.size > MAX_UPLOAD_BUFFER_BYTES) return f
+          return readUploadFileWithRetry(f)
+            .then(
+              (buf) =>
+                new File([buf], f.name || "upload.png", {
+                  type: f.type || guessUploadMime(f.name),
+                  lastModified: f.lastModified || Date.now()
+                })
+            )
+            .catch(() => f)
+        })
+      ).then((buffered) => {
+        try {
+          const dt = new DataTransfer()
+          buffered.forEach((f) => dt.items.add(f))
+          input.files = dt.files
+        } catch (_err) {
+          // Leave input.files as-is if the browser rejects reassignment.
+        }
+        if (!input.dataset) input.dataset = {}
+        input.dataset.studioBuffered = "1"
+        input.dispatchEvent(new Event("change", { bubbles: true }))
+      })
+    },
+    true
+  )
+}
 
 const Hooks = {
   ComposerInput: {
@@ -169,6 +273,7 @@ function setupIdleDisconnect(socket) {
   return { pause, resume, isPaused: () => paused }
 }
 
+setupUploadBuffer()
 liveSocket.connect()
 window.liveSocket = liveSocket
 window.studioIdleControl = setupIdleDisconnect(liveSocket)

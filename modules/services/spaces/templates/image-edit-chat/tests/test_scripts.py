@@ -6,6 +6,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -507,6 +509,233 @@ class HfFetchTests(unittest.TestCase):
         self.assertEqual(last["total"], 1000)
         self.assertGreater(last["rate"], 0)
         self.assertEqual(last["eta_sec"], 0.0)
+
+
+class TestAppJsUploadBuffer(unittest.TestCase):
+    def test_upload_buffer_detaches_volatile_android_file_and_skips_oversized(self) -> None:
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node not available to execute upload buffer DOM harness")
+
+        app_js_path = TEMPLATE_DIR / "app" / "assets" / "js" / "app.js"
+        source = app_js_path.read_text(encoding="utf-8")
+        self.assertIn("function setupUploadBuffer(", source, "app.js must define setupUploadBuffer")
+
+        # Strip ES imports and top-level liveSocket startup so we can execute setupUploadBuffer in Node.
+        body = re.sub(r"^\s*import\s+.*$", "", source, flags=re.MULTILINE)
+        body = re.sub(r"const liveSocket\s*=[\s\S]*?^\s*\}\)\s*$", "const liveSocket = null;", body, flags=re.MULTILINE)
+        body = re.sub(r"^liveSocket\.connect\(\).*$", "", body, flags=re.MULTILINE)
+        body = re.sub(r"^window\.liveSocket\s*=.*$", "", body, flags=re.MULTILINE)
+        body = re.sub(r"^window\.studioIdleControl\s*=.*$", "", body, flags=re.MULTILINE)
+        body = re.sub(r"^setupUploadBuffer\(\).*$", "", body, flags=re.MULTILINE)
+
+        harness = r"""
+const assert = require("node:assert/strict");
+
+function makeDom() {
+  const captureListeners = [];
+  const bubbleListeners = [];
+  const doc = {
+    hidden: false,
+    documentElement: {},
+    querySelector: () => null,
+    getElementById: () => null,
+    addEventListener(type, fn, opts) {
+      if (type !== "change") return;
+      const isCapture = opts === true || (opts && opts.capture === true);
+      (isCapture ? captureListeners : bubbleListeners).push(fn);
+    },
+  };
+  return {
+    doc,
+    captureListeners,
+    bubbleListeners,
+    dispatchChange(input) {
+      let stopped = false;
+      const ev = {
+        target: input,
+        bubbles: true,
+        stopImmediatePropagation() { stopped = true; },
+        stopPropagation() { stopped = true; },
+      };
+      for (const fn of captureListeners) {
+        fn(ev);
+        if (stopped) return;
+      }
+      for (const fn of bubbleListeners) {
+        fn(ev);
+        if (stopped) return;
+      }
+    },
+  };
+}
+
+class MockFile {
+  constructor(parts, name, opts = {}) {
+    this._parts = parts;
+    this.name = name;
+    this.type = opts.type || "";
+    this.lastModified = opts.lastModified || 0;
+    const bufs = parts.map((p) => {
+      if (p instanceof ArrayBuffer) return new Uint8Array(p);
+      if (ArrayBuffer.isView(p)) return new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      return Buffer.from(String(p));
+    });
+    this._bytes = Buffer.concat(bufs);
+    this.size = this._bytes.length;
+  }
+  async arrayBuffer() {
+    return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength);
+  }
+}
+
+class MockDataTransfer {
+  constructor() {
+    this._files = [];
+    this.items = { add: (f) => this._files.push(f) };
+  }
+  get files() {
+    return this._files;
+  }
+}
+
+class MockEvent {
+  constructor(type, opts = {}) {
+    this.type = type;
+    this.bubbles = !!opts.bubbles;
+  }
+}
+
+const dom = makeDom();
+globalThis.window = globalThis;
+globalThis.document = dom.doc;
+globalThis.DataTransfer = MockDataTransfer;
+globalThis.File = MockFile;
+globalThis.Event = MockEvent;
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => {
+  if (ms && ms > 1000) return origSetTimeout(fn, ms);
+  return origSetTimeout(fn, 0);
+};
+""" + body + r"""
+
+setupUploadBuffer(dom.doc);
+
+async function runCase(name, type, expectedType, payload) {
+  let received = null;
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  const input = {
+    tagName: "INPUT",
+    type: "file",
+    dataset: {},
+    connected: true,
+    files: [],
+    dispatchEvent(ev) {
+      if (ev.type === "change") dom.dispatchChange(input);
+      return true;
+    },
+  };
+
+  const volatileFile = {
+    name,
+    type,
+    size: payload.length,
+    lastModified: 1700000000000,
+    async arrayBuffer() {
+      if (!input.connected) {
+        const err = new Error("NotReadableError");
+        err.name = "NotReadableError";
+        throw err;
+      }
+      return payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+    },
+  };
+  input.files = [volatileFile];
+
+  dom.bubbleListeners.length = 0;
+  dom.bubbleListeners.push(async () => {
+    input.connected = false;
+    await Promise.resolve();
+    const f = input.files[0];
+    const buf = await f.arrayBuffer();
+    received = { bytes: Buffer.from(buf), type: f.type, name: f.name };
+    doneResolve();
+  });
+
+  dom.dispatchChange(input);
+  await Promise.race([
+    done,
+    new Promise((_, rej) => origSetTimeout(() => rej(new Error("timed out")), 2000)),
+  ]);
+  assert.ok(received, "bubble handler did not run");
+  assert.deepEqual(received.bytes, payload, "buffered file bytes mismatch");
+  assert.equal(received.type, expectedType, `expected MIME ${expectedType}, got ${received.type}`);
+  assert.equal(received.name, name);
+}
+
+async function runOversizedCase() {
+  let readCalled = false;
+  let received = null;
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  const input = {
+    tagName: "INPUT",
+    type: "file",
+    dataset: {},
+    files: [],
+    dispatchEvent(ev) {
+      if (ev.type === "change") dom.dispatchChange(input);
+      return true;
+    },
+  };
+
+  const bigFile = {
+    name: "huge.png",
+    type: "image/png",
+    size: 20 * 1024 * 1024 + 1,
+    lastModified: 1700000000000,
+    async arrayBuffer() {
+      readCalled = true;
+      return new ArrayBuffer(0);
+    },
+  };
+  input.files = [bigFile];
+
+  dom.bubbleListeners.length = 0;
+  dom.bubbleListeners.push(() => {
+    received = input.files[0];
+    doneResolve();
+  });
+
+  dom.dispatchChange(input);
+  await Promise.race([
+    done,
+    new Promise((_, rej) => origSetTimeout(() => rej(new Error("timed out")), 2000)),
+  ]);
+  assert.equal(readCalled, false, "oversized file must not be buffered in RAM");
+  assert.equal(received, bigFile, "oversized file should pass through untouched for :too_large error");
+}
+
+(async () => {
+  await runCase("1000008444.png", "image/png", "image/png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+  await runCase("1000008444.png", "", "image/png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]));
+  await runOversizedCase();
+  console.log("HARNESS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"upload buffer DOM harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+        )
+        self.assertIn("HARNESS_OK", res.stdout)
 
 
 if __name__ == "__main__":

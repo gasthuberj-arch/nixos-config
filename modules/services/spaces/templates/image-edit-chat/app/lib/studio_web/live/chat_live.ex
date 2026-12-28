@@ -320,6 +320,12 @@ defmodule StudioWeb.ChatLive do
       socket.assigns.thread_busy ->
         {:noreply, assign(socket, composer_error: "This thread already has an active job.")}
 
+      pending_upload?(socket.assigns) ->
+        {:noreply,
+         assign(socket,
+           composer_error: "Wait for the reference image upload to finish."
+         )}
+
       edit_only_without_ref?(socket.assigns) ->
         {:noreply,
          assign(socket,
@@ -991,12 +997,24 @@ defmodule StudioWeb.ChatLive do
     end
   end
 
+  def pending_upload?(assigns) do
+    case get_in(assigns, [:uploads, :reference_image]) do
+      %{entries: entries} when is_list(entries) ->
+        Enum.any?(entries, fn entry -> entry.valid? and not entry.done? end)
+
+      _ ->
+        false
+    end
+  end
+
   def edit_only_without_ref?(assigns) do
-    preset_mode(assigns.selected_preset) == "edit" and elem(effective_ref(assigns), 1) == nil
+    preset_mode(assigns.selected_preset) == "edit" and
+      elem(effective_ref(assigns), 1) == nil and
+      not pending_upload?(assigns)
   end
 
   def send_disabled?(assigns) do
-    assigns.thread_busy or edit_only_without_ref?(assigns)
+    assigns.thread_busy or pending_upload?(assigns) or edit_only_without_ref?(assigns)
   end
 
   def preset_mode(nil), do: "both"

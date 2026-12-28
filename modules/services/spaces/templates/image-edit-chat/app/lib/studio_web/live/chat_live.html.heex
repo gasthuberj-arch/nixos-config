@@ -431,7 +431,7 @@
               id="mode-chip"
               class="inline-flex items-center rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-[11px] font-medium text-zinc-400"
             >
-              New image (T2I)
+              {if(pending_upload?(assigns), do: "Uploading image…", else: "New image (T2I)")}
             </span>
           <% end %>
 
@@ -475,6 +475,9 @@
             class="inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300"
           >
             <span>{entry.client_name}</span>
+            <span :if={entry.valid? and not entry.done?} class="text-indigo-300">
+              {entry.progress}%
+            </span>
             <span :for={err <- upload_errors(@uploads.reference_image, entry)} class="text-red-300">
               {upload_error_to_string(err)}
             </span>
@@ -676,7 +679,7 @@
               disabled={send_disabled?(assigns)}
               class="inline-flex shrink-0 items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
             >
-              Send
+              {if(pending_upload?(assigns), do: "Uploading…", else: "Send")}
             </button>
           </div>
         </form>

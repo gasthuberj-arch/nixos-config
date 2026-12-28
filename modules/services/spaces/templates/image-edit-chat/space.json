@@ -1,0 +1,12 @@
+{
+  "title": "__SLUG__",
+  "description": "Gemini-style image edit chat (Phoenix LiveView + persistent sd-server Vulkan)",
+  "sdk": "docker",
+  "port": 4000,
+  "gpu": "vulkan",
+  "idle_timeout": "60m",
+  "startup_timeout": "120s",
+  "health_path": "/healthz",
+  "memory_limit": "24g",
+  "mount_hf_cache": true
+}

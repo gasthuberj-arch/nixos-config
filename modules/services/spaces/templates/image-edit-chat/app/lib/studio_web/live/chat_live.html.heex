@@ -1,0 +1,1089 @@
+<div
+  id="chat-app"
+  data-busy={if(@app_busy, do: "true", else: "false")}
+  data-hidden-timeout-ms={@hidden_timeout_ms}
+  data-idle-timeout-ms={@idle_timeout_ms}
+  class="flex h-[100dvh] w-full overflow-hidden bg-zinc-950 text-zinc-100"
+>
+  <%!-- Mobile drawer backdrop --%>
+  <div
+    :if={@drawer_open}
+    phx-click="close_drawer"
+    class="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm lg:hidden"
+    aria-hidden="true"
+  >
+  </div>
+
+  <%!-- Sidebar / mobile slide-over drawer --%>
+  <aside
+    id="thread-drawer"
+    class={[
+      "fixed inset-y-0 left-0 z-40 flex w-72 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/95 transition-transform duration-200 lg:static lg:translate-x-0",
+      if(@drawer_open, do: "translate-x-0", else: "-translate-x-full")
+    ]}
+  >
+    <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+      <div class="flex items-center gap-2">
+        <span class="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/20 text-sm font-semibold text-indigo-300">
+          ✦
+        </span>
+        <span class="text-sm font-semibold tracking-tight text-zinc-100">Image Edit Chat</span>
+      </div>
+      <button
+        type="button"
+        phx-click="close_drawer"
+        class="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 lg:hidden"
+        aria-label="Close drawer"
+      >
+        ✕
+      </button>
+    </div>
+
+    <div class="p-3">
+      <button
+        type="button"
+        phx-click="new_chat"
+        class="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800/80 px-3 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-700"
+      >
+        <span>+</span>
+        <span>New Chat</span>
+      </button>
+    </div>
+
+    <nav class="flex-1 overflow-y-auto px-2 pb-3" aria-label="Threads">
+      <p :if={@threads == []} class="px-3 py-6 text-center text-xs text-zinc-500">
+        No chats yet. Start a prompt below.
+      </p>
+
+      <ul class="space-y-1">
+        <li
+          :for={thr <- @threads}
+          class={[
+            "group rounded-xl p-2 transition",
+            if(@thread_id == thr["id"], do: "bg-zinc-800 text-zinc-100", else: "text-zinc-300 hover:bg-zinc-800/50")
+          ]}
+        >
+          <%= if @renaming_id == thr["id"] do %>
+            <form phx-submit="rename_thread" class="flex items-center gap-1.5">
+              <input type="hidden" name="thread_id" value={thr["id"]} />
+              <input
+                type="text"
+                name="title"
+                value={@rename_value}
+                autofocus
+                class="min-w-0 flex-1 rounded-lg border border-zinc-600 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                class="rounded-lg bg-indigo-600 px-2 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                phx-click="cancel_rename"
+                class="rounded-lg px-1.5 py-1 text-xs text-zinc-400 hover:text-zinc-100"
+              >
+                ✕
+              </button>
+            </form>
+          <% else %>
+            <div class="flex items-center gap-2.5">
+              <.link
+                patch={~p"/threads/#{thr["id"]}"}
+                class="flex min-w-0 flex-1 items-center gap-2.5"
+              >
+                <div class="h-9 w-9 shrink-0 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-950">
+                  <img
+                    :if={thr["thumbnail"]}
+                    src={media_url(thr["thumbnail"])}
+                    alt=""
+                    class="h-full w-full object-cover"
+                    loading="lazy"
+                  />
+                  <div
+                    :if={!thr["thumbnail"]}
+                    class="flex h-full w-full items-center justify-center text-xs text-zinc-600"
+                  >
+                    ◇
+                  </div>
+                </div>
+                <div class="min-w-0 flex-1">
+                  <p class="truncate text-sm font-medium">{thr["title"]}</p>
+                  <p class="text-[11px] text-zinc-500">{relative_time(thr["updated_at"])}</p>
+                </div>
+              </.link>
+
+              <div class="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  phx-click="start_rename"
+                  phx-value-id={thr["id"]}
+                  class="rounded-md p-1 text-xs text-zinc-500 hover:bg-zinc-700 hover:text-zinc-100"
+                  title="Rename thread"
+                  aria-label="Rename thread"
+                >
+                  ✎
+                </button>
+                <button
+                  type="button"
+                  phx-click="request_delete"
+                  phx-value-id={thr["id"]}
+                  class="rounded-md p-1 text-xs text-zinc-500 hover:bg-red-900/50 hover:text-red-300"
+                  title="Delete thread"
+                  aria-label="Delete thread"
+                >
+                  🗑
+                </button>
+              </div>
+            </div>
+
+            <div
+              :if={@confirm_delete_id == thr["id"]}
+              class="mt-2 flex items-center justify-between gap-2 rounded-lg border border-red-900/60 bg-red-950/40 px-2 py-1.5 text-xs"
+            >
+              <span class="text-red-200">Delete chat &amp; media?</span>
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  phx-click="confirm_delete"
+                  phx-value-id={thr["id"]}
+                  class="rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-500"
+                >
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  phx-click="cancel_delete"
+                  class="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          <% end %>
+        </li>
+      </ul>
+    </nav>
+
+    <div class="border-t border-zinc-800 p-3">
+      <button
+        type="button"
+        phx-click="open_models"
+        class="flex w-full items-center justify-between rounded-xl border border-zinc-700/80 bg-zinc-950/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+      >
+        <span>Models &amp; Downloads</span>
+        <span
+          :if={@dl_state && @dl_state.busy}
+          class="inline-flex h-2 w-2 rounded-full bg-amber-400 animate-pulse"
+          aria-label="Downloading"
+        >
+        </span>
+      </button>
+    </div>
+  </aside>
+
+  <%!-- Main workspace --%>
+  <div class="flex min-w-0 flex-1 flex-col">
+    <%!-- Top bar --%>
+    <header class="flex h-12 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950/90 px-3 backdrop-blur sm:px-4">
+      <div class="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          phx-click="toggle_drawer"
+          class="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-800 lg:hidden"
+          aria-label="Open drawer"
+        >
+          ☰
+        </button>
+        <h1 class="truncate text-sm font-semibold text-zinc-100">
+          <%= cond do %>
+            <% @thread -> %>
+              {@thread["title"]}
+            <% @thread_not_found -> %>
+              Thread {@thread_not_found}
+            <% true -> %>
+              Image Edit Chat
+          <% end %>
+        </h1>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <span
+          :if={@app_busy}
+          class="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300"
+        >
+          Busy
+        </span>
+        <button
+          type="button"
+          phx-click="open_models"
+          class="rounded-lg border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 lg:hidden"
+        >
+          Models
+        </button>
+      </div>
+    </header>
+
+    <%!-- Chat stream --%>
+    <section
+      id="chat-stream"
+      class="flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+    >
+      <div class="mx-auto flex w-full max-w-3xl flex-col gap-4">
+        <div
+          :if={@thread_not_found}
+          class="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-center"
+        >
+          <p class="text-sm font-medium text-zinc-200">
+            Thread <code class="text-xs text-zinc-400">{@thread_not_found}</code> not found.
+          </p>
+          <button
+            type="button"
+            phx-click="new_chat"
+            class="mt-3 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+          >
+            Start a new chat
+          </button>
+        </div>
+
+        <div
+          :if={!@thread_not_found && @messages == []}
+          class="flex flex-col items-center justify-center py-16 text-center"
+        >
+          <div class="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-500/15 text-2xl text-indigo-300">
+            ✦
+          </div>
+          <h2 class="text-lg font-semibold text-zinc-100">Image Edit Chat</h2>
+          <p class="mt-1.5 max-w-md text-sm text-zinc-400">
+            Describe an image to generate, or attach a photo to edit it step by step. Follow-up replies automatically chain the previous output.
+          </p>
+        </div>
+
+        <div :for={msg <- @messages} id={"msg-#{msg["id"]}"} class="flex flex-col">
+          <%!-- User bubble --%>
+          <div :if={msg["role"] == "user"} class="ml-auto max-w-[88%] sm:max-w-[75%]">
+            <div class="rounded-2xl rounded-tr-sm border border-indigo-500/30 bg-indigo-600/20 px-3.5 py-2.5 text-sm text-zinc-100">
+              <div
+                :if={msg["input_image"] || msg["parent_image"]}
+                class="mb-2 flex items-center gap-2 rounded-xl bg-zinc-950/60 p-1.5"
+              >
+                <img
+                  src={media_url(msg["input_image"] || msg["parent_image"])}
+                  alt="Reference image"
+                  class="h-12 w-12 rounded-lg object-cover"
+                />
+                <span class="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-300">
+                  {ref_badge_label(@messages, msg)}
+                </span>
+              </div>
+              <p class="whitespace-pre-wrap break-words">{msg["prompt"]}</p>
+            </div>
+            <p :if={msg["preset"]} class="mt-1 text-right text-[11px] text-zinc-500">
+              {msg["preset"]}
+            </p>
+          </div>
+
+          <%!-- Assistant bubble --%>
+          <div :if={msg["role"] == "assistant"} class="mr-auto w-full max-w-[92%] sm:max-w-[80%]">
+            <%!-- In-flight progress --%>
+            <div
+              :if={in_flight?(msg)}
+              class="rounded-2xl rounded-tl-sm border border-zinc-800 bg-zinc-900 p-3.5"
+            >
+              <div class="flex items-center justify-between gap-3">
+                <div class="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                  <span class="inline-block h-2 w-2 rounded-full bg-indigo-400 animate-pulse"></span>
+                  <span>{progress_label(msg, @messages, @live_progress)}</span>
+                </div>
+                <button
+                  type="button"
+                  phx-click="cancel_job"
+                  phx-value-thread-id={@thread_id}
+                  class="rounded-lg border border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  class="h-full rounded-full bg-indigo-500 transition-all duration-200"
+                  style={"width: #{progress_percent(msg, @live_progress)}%"}
+                >
+                </div>
+              </div>
+            </div>
+
+            <%!-- Completed output --%>
+            <div
+              :if={msg["status"] == "done" && msg["output_image"]}
+              class="overflow-hidden rounded-2xl rounded-tl-sm border border-zinc-800 bg-zinc-900"
+            >
+              <button
+                type="button"
+                phx-click="open_lightbox"
+                phx-value-msg-id={msg["id"]}
+                class="block w-full bg-zinc-950 text-left focus:outline-none"
+                aria-label="Open image lightbox"
+              >
+                <img
+                  src={media_url(msg["output_image"])}
+                  alt="Generated image"
+                  class="max-h-[60vh] w-full object-contain"
+                />
+              </button>
+              <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 px-3 py-2">
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    phx-click="edit_this"
+                    phx-value-image={msg["output_image"]}
+                    class="rounded-lg bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                  >
+                    Edit this
+                  </button>
+                  <button
+                    type="button"
+                    phx-click="regenerate"
+                    phx-value-msg-id={msg["id"]}
+                    class="rounded-lg border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Regenerate
+                  </button>
+                </div>
+                <p class="text-[11px] text-zinc-500">
+                  <span :if={msg["seed"]}>seed {msg["seed"]}</span>
+                  <span :if={msg["elapsed_sec"]}> · {msg["elapsed_sec"]}s</span>
+                </p>
+              </div>
+            </div>
+
+            <%!-- Error bubble --%>
+            <div
+              :if={msg["status"] == "error"}
+              class="rounded-2xl rounded-tl-sm border border-red-900/70 bg-red-950/40 px-3.5 py-2.5 text-sm text-red-200"
+            >
+              <div class="flex items-start justify-between gap-3">
+                <p class="break-words text-xs">{msg["error"] || "Generation failed."}</p>
+                <button
+                  type="button"
+                  phx-click="retry"
+                  phx-value-msg-id={msg["id"]}
+                  class="shrink-0 rounded-lg border border-red-800 bg-red-900/40 px-2.5 py-1 text-xs font-medium text-red-100 hover:bg-red-800/60"
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+
+            <%!-- Cancelled bubble --%>
+            <div
+              :if={msg["status"] == "cancelled"}
+              class="rounded-2xl rounded-tl-sm border border-zinc-800 bg-zinc-900/60 px-3.5 py-2 text-xs text-zinc-400"
+            >
+              <div class="flex items-center justify-between gap-3">
+                <span>Cancelled</span>
+                <button
+                  type="button"
+                  phx-click="retry"
+                  phx-value-msg-id={msg["id"]}
+                  class="rounded-lg border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <%!-- Sticky bottom composer --%>
+    <footer class="shrink-0 border-t border-zinc-800 bg-zinc-950/95 px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur sm:px-4">
+      <div class="mx-auto w-full max-w-3xl">
+        <% {ref_source, ref_path} = effective_ref(assigns) %>
+
+        <%!-- Reference chip & inline hints --%>
+        <div class="mb-2 flex flex-wrap items-center gap-2">
+          <%= if ref_path do %>
+            <span
+              id="ref-chip"
+              class="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/40 bg-indigo-500/15 py-0.5 pl-1 pr-2 text-xs text-indigo-200"
+            >
+              <img
+                src={media_url(ref_path)}
+                alt="Editing reference"
+                class="h-5 w-5 rounded-full object-cover"
+              />
+              <span>Editing</span>
+              <span :if={ref_source == :branch} class="text-[10px] text-indigo-300/80">(branched)</span>
+              <button
+                type="button"
+                phx-click="detach_ref"
+                class="ml-0.5 rounded-full px-1 text-indigo-200 hover:bg-indigo-500/30"
+                aria-label="Detach reference image"
+              >
+                ×
+              </button>
+            </span>
+          <% else %>
+            <span
+              id="mode-chip"
+              class="inline-flex items-center rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-[11px] font-medium text-zinc-400"
+            >
+              New image (T2I)
+            </span>
+          <% end %>
+
+          <span
+            :if={edit_only_without_ref?(assigns)}
+            class="text-xs text-amber-300"
+          >
+            This preset requires a reference image. Attach a photo or switch preset.
+          </span>
+
+          <span
+            :if={@thread_busy}
+            class="text-xs text-zinc-400"
+          >
+            Generating in this thread… switch threads to queue another.
+          </span>
+
+          <span
+            :if={@upload_error}
+            class="text-xs text-red-300"
+          >
+            {@upload_error}
+          </span>
+
+          <span
+            :if={@composer_error}
+            class="text-xs text-red-300"
+          >
+            {@composer_error}
+          </span>
+
+          <span
+            :for={err <- upload_errors(@uploads.reference_image)}
+            class="text-xs text-red-300"
+          >
+            {upload_error_to_string(err)}
+          </span>
+
+          <span
+            :for={entry <- @uploads.reference_image.entries}
+            class="inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300"
+          >
+            <span>{entry.client_name}</span>
+            <span :for={err <- upload_errors(@uploads.reference_image, entry)} class="text-red-300">
+              {upload_error_to_string(err)}
+            </span>
+            <button
+              type="button"
+              phx-click="cancel_upload"
+              phx-value-ref={entry.ref}
+              class="text-zinc-400 hover:text-zinc-100"
+              aria-label="Cancel upload"
+            >
+              ×
+            </button>
+          </span>
+        </div>
+
+        <%!-- Settings popover --%>
+        <div
+          :if={@settings_open}
+          id="settings-popover"
+          class="mb-2 rounded-2xl border border-zinc-800 bg-zinc-900 p-3 shadow-xl"
+        >
+          <div class="mb-2 flex items-center justify-between">
+            <span class="text-xs font-semibold text-zinc-200">Generation Settings</span>
+            <button
+              type="button"
+              phx-click="close_settings"
+              class="rounded p-0.5 text-xs text-zinc-400 hover:text-zinc-100"
+              aria-label="Close settings"
+            >
+              ✕
+            </button>
+          </div>
+          <form phx-change="update_settings" phx-submit="close_settings" class="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+            <label class="col-span-2 flex flex-col gap-1 text-[11px] text-zinc-400 sm:col-span-3">
+              <span>Resolution</span>
+              <select
+                name="resolution"
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              >
+                <option
+                  :for={{label, val} <- @resolution_options}
+                  value={val}
+                  selected={@resolution == val}
+                >
+                  {label}
+                </option>
+              </select>
+            </label>
+
+            <label class="flex flex-col gap-1 text-[11px] text-zinc-400">
+              <span>Steps</span>
+              <input
+                type="number"
+                name="steps"
+                min="1"
+                max="200"
+                value={@steps}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </label>
+
+            <label class="flex flex-col gap-1 text-[11px] text-zinc-400">
+              <span>CFG</span>
+              <input
+                type="number"
+                name="cfg_scale"
+                step="0.1"
+                min="0"
+                max="30"
+                value={@cfg_scale}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </label>
+
+            <label class="flex flex-col gap-1 text-[11px] text-zinc-400">
+              <span>Guidance</span>
+              <input
+                type="number"
+                name="guidance"
+                step="0.1"
+                min="0"
+                max="30"
+                value={@guidance}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </label>
+
+            <label class="flex flex-col gap-1 text-[11px] text-zinc-400">
+              <span>Seed (-1 random)</span>
+              <input
+                type="number"
+                name="seed"
+                min="-1"
+                value={@seed}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </label>
+
+            <label class="col-span-2 flex flex-col gap-1 text-[11px] text-zinc-400">
+              <span>Negative prompt</span>
+              <input
+                type="text"
+                name="negative_prompt"
+                value={@negative_prompt}
+                placeholder="Things to avoid"
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </label>
+
+            <label class="col-span-2 flex flex-col gap-1 text-[11px] text-zinc-400 sm:col-span-3">
+              <div class="flex items-center justify-between">
+                <span>HF token (optional, kept in memory only)</span>
+                <button
+                  :if={@hf_token_set}
+                  type="button"
+                  phx-click="clear_hf_token"
+                  class="text-[11px] text-indigo-300 hover:underline"
+                >
+                  Clear token
+                </button>
+              </div>
+              <input
+                type="password"
+                name="hf_token"
+                value=""
+                autocomplete="off"
+                placeholder={if(@hf_token_set, do: "Token set in memory (enter to replace)", else: "Optional Hugging Face token")}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </label>
+          </form>
+        </div>
+
+        <%!-- Composer form (keep live_file_input permanently mounted for Android Chrome) --%>
+        <form
+          id="composer-form"
+          phx-submit="send_prompt"
+          phx-change="validate_composer"
+          class="rounded-2xl border border-zinc-800 bg-zinc-900 p-2"
+        >
+          <.live_file_input upload={@uploads.reference_image} class="sr-only" />
+
+          <textarea
+            id="prompt-input"
+            name="prompt"
+            rows="2"
+            phx-hook="ComposerInput"
+            placeholder="Describe an image or an edit…"
+            class="w-full resize-none bg-transparent px-2 py-1 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+          >{@prompt}</textarea>
+
+          <div class="mt-1.5 flex items-center justify-between gap-2">
+            <div class="flex min-w-0 items-center gap-1.5">
+              <label
+                for={@uploads.reference_image.ref}
+                class="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-zinc-700 bg-zinc-800 text-sm text-zinc-200 hover:bg-zinc-700"
+                title="Attach reference image"
+                aria-label="Attach reference image"
+              >
+                📎
+              </label>
+
+              <select
+                id="preset-select"
+                name="preset"
+                phx-change="select_preset"
+                aria-label="Model preset"
+                class="max-w-[14rem] truncate rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 focus:border-indigo-400 focus:outline-none sm:max-w-[18rem]"
+              >
+                <option
+                  :for={preset <- @presets}
+                  value={preset["name"]}
+                  selected={@selected_preset_name == preset["name"]}
+                >
+                  {preset["name"]}
+                </option>
+              </select>
+
+              <button
+                type="button"
+                phx-click="toggle_settings"
+                class={[
+                  "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border text-sm transition",
+                  if(@settings_open,
+                    do: "border-indigo-500/60 bg-indigo-500/20 text-indigo-200",
+                    else: "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                  )
+                ]}
+                title="Settings"
+                aria-label="Settings"
+              >
+                ⚙
+              </button>
+            </div>
+
+            <button
+              id="send-button"
+              type="submit"
+              disabled={send_disabled?(assigns)}
+              class="inline-flex shrink-0 items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+            >
+              Send
+            </button>
+          </div>
+        </form>
+      </div>
+    </footer>
+  </div>
+
+  <%!-- Lightbox modal --%>
+  <% lb_msg = lightbox_message(@messages, @lightbox_msg_id) %>
+  <div
+    :if={lb_msg}
+    id="lightbox-modal"
+    class="fixed inset-0 z-50 flex flex-col bg-black/90 p-3 backdrop-blur-sm sm:p-6"
+    role="dialog"
+    aria-modal="true"
+  >
+    <% lb_user = linked_user_msg(@messages, lb_msg) %>
+    <div class="mb-3 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          phx-click="toggle_lightbox_zoom"
+          class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
+        >
+          {if(@lightbox_zoomed, do: "Zoom out", else: "Zoom in")}
+        </button>
+        <a
+          href={media_url(lb_msg["output_image"])}
+          download
+          class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
+        >
+          Download
+        </a>
+        <button
+          type="button"
+          phx-click="edit_this"
+          phx-value-image={lb_msg["output_image"]}
+          class="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+        >
+          Edit this
+        </button>
+        <button
+          type="button"
+          phx-click="regenerate"
+          phx-value-msg-id={lb_msg["id"]}
+          class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
+        >
+          Regenerate
+        </button>
+      </div>
+      <button
+        type="button"
+        phx-click="close_lightbox"
+        class="rounded-lg bg-zinc-900 p-1.5 text-sm text-zinc-300 hover:bg-zinc-800"
+        aria-label="Close lightbox"
+      >
+        ✕
+      </button>
+    </div>
+
+    <div class="flex flex-1 items-center justify-center overflow-auto">
+      <img
+        src={media_url(lb_msg["output_image"])}
+        alt="Generated image preview"
+        class={
+          if(@lightbox_zoomed,
+            do: "max-w-none scale-150 transform cursor-zoom-out",
+            else: "max-h-full max-w-full cursor-zoom-in object-contain"
+          )
+        }
+        phx-click="toggle_lightbox_zoom"
+      />
+    </div>
+
+    <div class="mt-3 rounded-xl border border-zinc-800 bg-zinc-900/90 px-4 py-2.5 text-xs text-zinc-300">
+      <p :if={lb_user} class="font-medium text-zinc-100">{lb_user["prompt"]}</p>
+      <p class="mt-1 text-zinc-400">
+        <span>{lb_msg["preset"] || (lb_user && lb_user["preset"])}</span>
+        <span :if={lb_msg["seed"]}> · seed {lb_msg["seed"]}</span>
+        <span :if={lb_msg["elapsed_sec"]}> · {lb_msg["elapsed_sec"]}s</span>
+      </p>
+    </div>
+  </div>
+
+  <%!-- Models & Downloads sheet --%>
+  <div
+    :if={@models_open}
+    id="models-sheet"
+    class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm sm:items-center sm:p-4"
+    role="dialog"
+    aria-modal="true"
+  >
+    <div class="flex max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-zinc-800 bg-zinc-950 shadow-2xl sm:rounded-2xl">
+      <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+        <div>
+          <h2 class="text-sm font-semibold text-zinc-100">Models &amp; Downloads</h2>
+          <p class="text-[11px] text-zinc-400">Shared Hugging Face cache — pre-download only (no delete)</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            phx-click="refresh_model_statuses"
+            class="rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            phx-click="close_models"
+            class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            aria-label="Close models sheet"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 space-y-4 overflow-y-auto p-4">
+        <%!-- Active download bar --%>
+        <div
+          :if={@dl_state && @dl_state.busy}
+          class="rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-3"
+        >
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-indigo-200">
+              Downloading {@dl_state.active_preset}
+              <span :if={@dl_state.progress}>
+                — {@dl_state.progress.percent}%
+                <span :if={@dl_state.progress.rate_mbps > 0}>
+                  ({@dl_state.progress.rate_mbps} MB/s)
+                </span>
+              </span>
+            </span>
+            <button
+              id="active-cancel-download"
+              type="button"
+              phx-click="cancel_download"
+              class="rounded-lg border border-indigo-400/50 px-2.5 py-0.5 text-[11px] text-indigo-100 hover:bg-indigo-500/30"
+            >
+              Cancel
+            </button>
+          </div>
+          <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+            <div
+              class="h-full rounded-full bg-indigo-500 transition-all"
+              style={"width: #{(@dl_state.progress && @dl_state.progress.percent) || 0}%"}
+            >
+            </div>
+          </div>
+        </div>
+
+        <p :if={@model_status_error} class="text-xs text-red-300">{@model_status_error}</p>
+        <p :if={@model_status_loading} class="text-xs text-zinc-400">Checking cache…</p>
+
+        <%!-- Preset list --%>
+        <div class="space-y-2.5">
+          <div
+            :for={preset <- @presets}
+            class="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3"
+          >
+            <% slug = preset_slug(preset) %>
+            <% status = Map.get(@model_statuses, slug) %>
+            <% is_downloading = @dl_state && @dl_state.busy && @dl_state.active_preset == slug %>
+
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-semibold text-zinc-100">{preset["name"]}</span>
+                  <span class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
+                    {preset["mode"]}
+                  </span>
+                  <span
+                    :if={status && status.cached}
+                    class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                  >
+                    Cached
+                  </span>
+                  <span
+                    :if={status && !status.cached}
+                    class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400"
+                  >
+                    Missing
+                  </span>
+                </div>
+              </div>
+
+              <%= if is_downloading do %>
+                <button
+                  type="button"
+                  phx-click="cancel_download"
+                  class="rounded-lg border border-red-700 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-900/40"
+                >
+                  Cancel
+                </button>
+              <% else %>
+                <button
+                  type="button"
+                  phx-click="pre_download"
+                  phx-value-preset={preset["name"]}
+                  disabled={@dl_state && @dl_state.busy}
+                  class="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                >
+                  Pre-Download
+                </button>
+              <% end %>
+            </div>
+
+            <div :if={status && status.components != []} class="mt-2 space-y-1 border-t border-zinc-800/80 pt-2">
+              <div
+                :for={comp <- status.components}
+                class="flex items-center justify-between gap-2 text-[11px]"
+              >
+                <span class="truncate text-zinc-400">
+                  <span class="text-zinc-500">{comp.slot}:</span>
+                  {comp.repo_id} / {comp.file}
+                </span>
+                <span class={[
+                  "shrink-0 font-mono",
+                  if(comp.hit, do: "text-emerald-300", else: "text-zinc-400")
+                ]}>
+                  <%= cond do %>
+                    <% comp.hit -> %>
+                      cached ({format_bytes(comp.bytes)})
+                    <% comp.partial_bytes > 0 -> %>
+                      partial ({format_bytes(comp.partial_bytes)})
+                    <% true -> %>
+                      not cached
+                  <% end %>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <%!-- Custom preset form --%>
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
+          <h3 class="text-xs font-semibold text-zinc-100">Add Custom Preset</h3>
+          <p class="mt-0.5 text-[11px] text-zinc-400">Saved to /data/presets.json</p>
+
+          <p :if={@custom_preset_error} class="mt-2 text-xs text-red-300">{@custom_preset_error}</p>
+          <p :if={@custom_preset_success} class="mt-2 text-xs text-emerald-300">{@custom_preset_success}</p>
+
+          <form
+            id="custom-preset-form"
+            phx-submit="save_custom_preset"
+            class="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2"
+          >
+            <input
+              type="text"
+              name="name"
+              placeholder="Preset name"
+              value={@custom_preset_form["name"]}
+              required
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <select
+              name="mode"
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            >
+              <option value="both" selected={@custom_preset_form["mode"] == "both"}>both (Edit &amp; T2I)</option>
+              <option value="edit" selected={@custom_preset_form["mode"] == "edit"}>edit only</option>
+              <option value="t2i" selected={@custom_preset_form["mode"] == "t2i"}>t2i only</option>
+            </select>
+            <input
+              type="text"
+              name="model_repo"
+              placeholder="model_repo (e.g. org/repo)"
+              value={@custom_preset_form["model_repo"]}
+              required
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="model_file"
+              placeholder="model_file (optional hint)"
+              value={@custom_preset_form["model_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="vae_repo"
+              placeholder="vae_repo"
+              value={@custom_preset_form["vae_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="vae_file"
+              placeholder="vae_file"
+              value={@custom_preset_form["vae_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="llm_repo"
+              placeholder="llm_repo (optional)"
+              value={@custom_preset_form["llm_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="llm_file"
+              placeholder="llm_file (optional)"
+              value={@custom_preset_form["llm_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="clip_l_repo"
+              placeholder="clip_l_repo (optional)"
+              value={@custom_preset_form["clip_l_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="clip_l_file"
+              placeholder="clip_l_file (optional)"
+              value={@custom_preset_form["clip_l_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="t5xxl_repo"
+              placeholder="t5xxl_repo (optional)"
+              value={@custom_preset_form["t5xxl_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="t5xxl_file"
+              placeholder="t5xxl_file (optional)"
+              value={@custom_preset_form["t5xxl_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="lora_repo"
+              placeholder="lora_repo (optional)"
+              value={@custom_preset_form["lora_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="lora_file"
+              placeholder="lora_file (optional)"
+              value={@custom_preset_form["lora_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="number"
+              step="0.1"
+              min="0"
+              name="lora_scale"
+              placeholder="LoRA scale"
+              value={@custom_preset_form["lora_scale"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="sampler"
+              placeholder="Sampler (e.g. euler)"
+              value={@custom_preset_form["sampler"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="extra_model_args"
+              placeholder="extra_model_args (optional)"
+              value={@custom_preset_form["extra_model_args"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none sm:col-span-2"
+            />
+            <div class="grid grid-cols-3 gap-2 sm:col-span-2">
+              <input
+                type="number"
+                name="steps"
+                placeholder="Steps"
+                value={@custom_preset_form["steps"]}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+              <input
+                type="number"
+                step="0.1"
+                name="cfg_scale"
+                placeholder="CFG"
+                value={@custom_preset_form["cfg_scale"]}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+              <input
+                type="number"
+                step="0.1"
+                name="guidance"
+                placeholder="Guidance"
+                value={@custom_preset_form["guidance"]}
+                class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+              />
+            </div>
+            <div class="sm:col-span-2 flex justify-end">
+              <button
+                type="submit"
+                class="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+              >
+                Save Preset
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

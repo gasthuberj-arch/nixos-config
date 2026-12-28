@@ -1,0 +1,10 @@
+/_build/
+/deps/
+/priv/static/assets/
+/priv/static/cache_manifest.json
+/tmp/
+/*.ez
+/erl_crash.dump
+/.fetch
+*.tar
+.DS_Store

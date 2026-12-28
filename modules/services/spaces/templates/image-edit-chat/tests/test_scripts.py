@@ -295,6 +295,9 @@ class HfFetchTests(unittest.TestCase):
             self.assertIn("bytes", prog)
             self.assertIn("total", prog)
             self.assertIn("rate", prog)
+            self.assertIn("eta_sec", prog)
+            self.assertEqual(prog["file_index"], 1)
+            self.assertEqual(prog["file_count"], 4)
 
             sd_models = data_dir / "sd-models"
             self.assertTrue((sd_models / "diffusion_models" / "qwen-image-edit-2511-Q4_K_M.gguf").is_symlink())
@@ -475,6 +478,35 @@ class HfFetchTests(unittest.TestCase):
             self.assertEqual(events[-1]["event"], "done")
             self.assertEqual(events[-1]["synced"], ["chroma-cached"])
             self.assertEqual(events[-1]["skipped"], ["missing-preset"])
+
+
+    def test_progress_tqdm_tracks_xet_transfer_bar_and_eta(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            tqdm_cls = self.hf_fetch._make_progress_tqdm(
+                "diffusion_model",
+                "org/repo",
+                "model.gguf",
+                None,
+                file_index=2,
+                file_count=4,
+            )
+            tqdm_cls.emit_initial()
+            transfer_bar = tqdm_cls(desc="Downloading bytes", total=1000)
+            transfer_bar.update(500)
+            transfer_bar.update_transfer(500)
+
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertGreaterEqual(len(events), 2)
+        self.assertEqual(events[0]["bytes"], 0)
+        self.assertEqual(events[0]["file_index"], 2)
+        self.assertEqual(events[0]["file_count"], 4)
+        self.assertIsNone(events[0]["eta_sec"])
+        last = events[-1]
+        self.assertEqual(last["bytes"], 1000)
+        self.assertEqual(last["total"], 1000)
+        self.assertGreater(last["rate"], 0)
+        self.assertEqual(last["eta_sec"], 0.0)
 
 
 if __name__ == "__main__":

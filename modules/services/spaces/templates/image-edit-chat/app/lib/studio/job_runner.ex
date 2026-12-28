@@ -217,7 +217,15 @@ defmodule Studio.JobRunner do
         state.pubsub,
         topic(active.thread_id),
         {:job_progress, active.thread_id, active.assistant_id,
-         %{stage: "downloading", progress: progress.percent, rate_mbps: progress.rate_mbps}}
+         %{
+           stage: "downloading",
+           progress: progress.percent,
+           rate_mbps: progress.rate_mbps,
+           eta_sec: Map.get(progress, :eta_sec),
+           file_index: Map.get(progress, :file_index),
+           file_count: Map.get(progress, :file_count),
+           file: Map.get(progress, :file)
+         }}
       )
 
       if msg, do: broadcast_update(state, active.thread_id, msg)

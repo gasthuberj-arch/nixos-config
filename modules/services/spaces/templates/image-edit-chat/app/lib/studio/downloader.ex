@@ -173,6 +173,7 @@ defmodule Studio.Downloader do
       [
         {~c"DATA_DIR", to_charlist(state.data_dir)},
         {~c"HF_HOME", to_charlist(state.hf_home)},
+        {~c"HF_XET_HIGH_PERFORMANCE", ~c"1"},
         {~c"SD_MODEL_DIR", to_charlist(state.sd_model_dir)}
       ] ++ if(token, do: [{~c"HF_TOKEN", to_charlist(token)}], else: [])
 
@@ -335,10 +336,13 @@ defmodule Studio.Downloader do
       slot: payload["slot"],
       repo_id: payload["repo_id"],
       file: payload["file"],
+      file_index: payload["file_index"],
+      file_count: payload["file_count"],
       bytes: bytes,
       total: total,
       rate: rate,
       rate_mbps: rate_mbps,
+      eta_sec: payload["eta_sec"],
       percent: percent
     }
 

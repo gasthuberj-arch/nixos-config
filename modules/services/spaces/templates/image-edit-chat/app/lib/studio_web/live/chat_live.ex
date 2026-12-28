@@ -1042,17 +1042,41 @@ defmodule StudioWeb.ChatLive do
     stage = Map.get(live, :stage) || Map.get(live, "stage") || msg["stage"] || msg["status"] || "queued"
     progress = Map.get(live, :progress) || Map.get(live, "progress") || msg["progress"] || 0
     rate_mbps = Map.get(live, :rate_mbps) || Map.get(live, "rate_mbps")
+    eta_sec = Map.get(live, :eta_sec) || Map.get(live, "eta_sec")
+    file_index = Map.get(live, :file_index) || Map.get(live, "file_index")
+    file_count = Map.get(live, :file_count) || Map.get(live, "file_count")
     step = Map.get(live, :step) || Map.get(live, "step")
     total_steps = Map.get(live, :total_steps) || Map.get(live, "total_steps")
 
     case to_string(stage) do
       "downloading" ->
-        base = "downloading #{progress}%"
+        base =
+          if is_integer(file_index) and is_integer(file_count) and file_count > 0 do
+            "downloading #{file_index}/#{file_count} #{progress}%"
+          else
+            "downloading #{progress}%"
+          end
 
-        if is_number(rate_mbps) and rate_mbps > 0 do
-          "#{base} (#{:erlang.float_to_binary(rate_mbps / 1, decimals: 1)} MB/s)"
-        else
+        details =
+          []
+          |> then(fn acc ->
+            if is_number(rate_mbps) and rate_mbps > 0 do
+              acc ++ ["#{:erlang.float_to_binary(rate_mbps / 1, decimals: 1)} MB/s"]
+            else
+              acc
+            end
+          end)
+          |> then(fn acc ->
+            case format_eta(eta_sec) do
+              nil -> acc
+              eta -> acc ++ ["ETA #{eta}"]
+            end
+          end)
+
+        if details == [] do
           base
+        else
+          "#{base} (#{Enum.join(details, ", ")})"
         end
 
       "queued" ->
@@ -1106,6 +1130,27 @@ defmodule StudioWeb.ChatLive do
   def in_flight?(msg) do
     msg["status"] in ThreadStore.in_flight_statuses()
   end
+
+  def format_eta(seconds) when is_number(seconds) and seconds >= 0 do
+    secs = round(seconds)
+
+    cond do
+      secs < 60 ->
+        "#{secs}s"
+
+      secs < 3600 ->
+        mins = div(secs, 60)
+        rem_secs = rem(secs, 60)
+        "#{mins}m #{String.pad_leading(Integer.to_string(rem_secs), 2, "0")}s"
+
+      true ->
+        hours = div(secs, 3600)
+        mins = div(rem(secs, 3600), 60)
+        "#{hours}h #{String.pad_leading(Integer.to_string(mins), 2, "0")}m"
+    end
+  end
+
+  def format_eta(_), do: nil
 
   def format_bytes(bytes) when is_integer(bytes) and bytes >= 1_000_000_000 do
     "#{:erlang.float_to_binary(bytes / 1_000_000_000, decimals: 2)} GB"

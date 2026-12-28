@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export HF_HOME="${HF_HOME:-/cache/huggingface}"
+export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 export SD_MODEL_DIR="${SD_MODEL_DIR:-/cache/huggingface}"
 
 mkdir -p \

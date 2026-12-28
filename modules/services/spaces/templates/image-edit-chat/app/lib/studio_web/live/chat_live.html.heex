@@ -804,9 +804,12 @@
             <span class="font-medium text-indigo-200">
               Downloading {@dl_state.active_preset}
               <span :if={@dl_state.progress}>
+                <span :if={is_integer(@dl_state.progress[:file_index]) and is_integer(@dl_state.progress[:file_count]) and @dl_state.progress[:file_count] > 0}>
+                  ({@dl_state.progress[:file_index]}/{@dl_state.progress[:file_count]})
+                </span>
                 — {@dl_state.progress.percent}%
-                <span :if={@dl_state.progress.rate_mbps > 0}>
-                  ({@dl_state.progress.rate_mbps} MB/s)
+                <span :if={@dl_state.progress.rate_mbps > 0 or is_number(@dl_state.progress[:eta_sec])}>
+                  (<span :if={@dl_state.progress.rate_mbps > 0}>{@dl_state.progress.rate_mbps} MB/s</span><span :if={@dl_state.progress.rate_mbps > 0 and format_eta(@dl_state.progress[:eta_sec])}>, </span><span :if={format_eta(@dl_state.progress[:eta_sec])}>ETA {format_eta(@dl_state.progress[:eta_sec])}</span>)
                 </span>
               </span>
             </span>

@@ -339,10 +339,51 @@ def _normalize_presets(data: Any) -> list[dict[str, Any]]:
     raise ValueError("Preset JSON must be an object or array of objects.")
 
 
-def _make_progress_tqdm(slot: str, repo_id: str, filename: str, token: str | None):
+def _make_progress_tqdm(
+    slot: str,
+    repo_id: str,
+    filename: str,
+    token: str | None,
+    file_index: int = 1,
+    file_count: int = 1,
+):
     start_t = time.monotonic()
     last_emit = [0.0]
-    state = {"bytes": 0, "total": 0}
+    state: dict[str, int] = {"n": 0, "net_n": 0, "total": 0}
+
+    def _emit_progress(force: bool = False) -> None:
+        now = time.monotonic()
+        effective = max(state["n"], state["net_n"])
+        total = state["total"]
+        if total > 0:
+            effective = min(effective, total)
+        if not force and (now - last_emit[0]) < 0.25 and (total == 0 or effective < total):
+            return
+        last_emit[0] = now
+        elapsed = max(now - start_t, 1e-6)
+        rate = effective / elapsed if effective > 0 else 0.0
+        eta_sec: float | None
+        if total > 0 and effective >= total:
+            eta_sec = 0.0
+        elif total > 0 and rate > 0:
+            eta_sec = round((total - effective) / rate, 1)
+        else:
+            eta_sec = None
+        _emit(
+            {
+                "event": "progress",
+                "slot": slot,
+                "repo_id": repo_id,
+                "file": filename,
+                "file_index": file_index,
+                "file_count": file_count,
+                "bytes": effective,
+                "total": total,
+                "rate": round(rate, 2),
+                "eta_sec": eta_sec,
+            },
+            token=token,
+        )
 
     class _ProgressTqdm(_hf_tqdm_base):  # type: ignore[misc,valid-type]
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -351,43 +392,35 @@ def _make_progress_tqdm(slot: str, repo_id: str, filename: str, token: str | Non
             name = str(kwargs.get("name", ""))
             self._is_transfer = (desc == "Downloading bytes") or name.endswith(".transfer")
             total = kwargs.get("total")
-            if total and not self._is_transfer and int(total) > state["total"]:
+            if total and int(total) > state["total"]:
                 state["total"] = int(total)
             super().__init__(*args, **kwargs)
 
         def update(self, n: float | None = 1) -> bool | None:
-            if n and not self._is_transfer:
-                state["bytes"] += int(n)
-                self._maybe_emit(force=False)
+            if n:
+                if self._is_transfer:
+                    state["net_n"] += int(n)
+                else:
+                    state["n"] += int(n)
+                _emit_progress(force=False)
             return super().update(n)
 
+        def update_transfer(self, n: float | None = 1) -> None:
+            if n:
+                state["net_n"] += int(n)
+                _emit_progress(force=False)
+
+        def set_transfer_postfix_str(self, s: str = "", refresh: bool = True) -> None:
+            pass
+
         def reset(self, total: float | None = None) -> None:
+            if total is not None and int(total) > state["total"]:
+                state["total"] = int(total)
             if not self._is_transfer:
-                if total is not None:
-                    state["total"] = int(total)
-                state["bytes"] = 0
+                state["n"] = 0
             super().reset(total=total)
 
-        def _maybe_emit(self, force: bool = False) -> None:
-            now = time.monotonic()
-            if not force and (now - last_emit[0]) < 0.25 and state["bytes"] < state["total"]:
-                return
-            last_emit[0] = now
-            elapsed = max(now - start_t, 1e-6)
-            rate = state["bytes"] / elapsed
-            _emit(
-                {
-                    "event": "progress",
-                    "slot": slot,
-                    "repo_id": repo_id,
-                    "file": filename,
-                    "bytes": state["bytes"],
-                    "total": state["total"],
-                    "rate": round(rate, 2),
-                },
-                token=token,
-            )
-
+    _ProgressTqdm.emit_initial = lambda: _emit_progress(force=True)  # type: ignore[attr-defined]
     return _ProgressTqdm
 
 
@@ -471,7 +504,10 @@ def cmd_fetch(args: argparse.Namespace, hf_home: Path, data_dir: Path, token: st
     slot_relpaths: dict[str, str] = {}
     files_map: dict[str, str] = {}
 
-    for _, slot, subdir, _, repo_id, hint in _configured_components(preset):
+    components = _configured_components(preset)
+    file_count = len(components)
+
+    for file_index, (_, slot, subdir, _, repo_id, hint) in enumerate(components, start=1):
         _emit(
             {
                 "event": "resolving",
@@ -526,7 +562,15 @@ def cmd_fetch(args: argparse.Namespace, hf_home: Path, data_dir: Path, token: st
                 },
                 token=token,
             )
-            tqdm_cls = _make_progress_tqdm(slot, repo_id, exact, token)
+            tqdm_cls = _make_progress_tqdm(
+                slot,
+                repo_id,
+                exact,
+                token,
+                file_index=file_index,
+                file_count=file_count,
+            )
+            tqdm_cls.emit_initial()  # type: ignore[attr-defined]
             downloaded = hf_hub_download(
                 repo_id=repo_id,
                 filename=exact,

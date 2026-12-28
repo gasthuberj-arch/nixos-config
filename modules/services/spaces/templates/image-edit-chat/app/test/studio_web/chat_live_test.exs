@@ -807,4 +807,29 @@ defmodule StudioWeb.ChatLiveTest do
       assert render(view) =~ "Unsupported or invalid image"
     end
   end
+
+  describe "download progress formatting" do
+    test "formats component index, speed, and ETA in progress_label and format_eta" do
+      msg = %{"id" => "asst_1", "stage" => "downloading", "status" => "downloading", "progress" => 0}
+
+      live_prog = %{
+        "asst_1" => %{
+          stage: "downloading",
+          progress: 64,
+          rate_mbps: 12.1,
+          eta_sec: 135,
+          file_index: 2,
+          file_count: 4
+        }
+      }
+
+      assert StudioWeb.ChatLive.progress_label(msg, [], live_prog) ==
+               "downloading 2/4 64% (12.1 MB/s, ETA 2m 15s)"
+
+      assert StudioWeb.ChatLive.format_eta(45) == "45s"
+      assert StudioWeb.ChatLive.format_eta(135) == "2m 15s"
+      assert StudioWeb.ChatLive.format_eta(3900) == "1h 05m"
+      assert StudioWeb.ChatLive.format_eta(nil) == nil
+    end
+  end
 end

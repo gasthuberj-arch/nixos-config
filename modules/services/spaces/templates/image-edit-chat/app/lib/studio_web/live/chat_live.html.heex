@@ -985,6 +985,34 @@
             />
             <input
               type="text"
+              name="clip_l_repo"
+              placeholder="clip_l_repo (optional)"
+              value={@custom_preset_form["clip_l_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="clip_l_file"
+              placeholder="clip_l_file (optional)"
+              value={@custom_preset_form["clip_l_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="t5xxl_repo"
+              placeholder="t5xxl_repo (optional)"
+              value={@custom_preset_form["t5xxl_repo"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="t5xxl_file"
+              placeholder="t5xxl_file (optional)"
+              value={@custom_preset_form["t5xxl_file"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
               name="lora_repo"
               placeholder="lora_repo (optional)"
               value={@custom_preset_form["lora_repo"]}
@@ -996,6 +1024,29 @@
               placeholder="lora_file (optional)"
               value={@custom_preset_form["lora_file"]}
               class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="number"
+              step="0.1"
+              min="0"
+              name="lora_scale"
+              placeholder="LoRA scale"
+              value={@custom_preset_form["lora_scale"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="sampler"
+              placeholder="Sampler (e.g. euler)"
+              value={@custom_preset_form["sampler"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+            />
+            <input
+              type="text"
+              name="extra_model_args"
+              placeholder="extra_model_args (optional)"
+              value={@custom_preset_form["extra_model_args"]}
+              class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none sm:col-span-2"
             />
             <div class="grid grid-cols-3 gap-2 sm:col-span-2">
               <input

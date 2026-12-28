@@ -13,6 +13,7 @@ config :studio, StudioWeb.Endpoint,
 
 config :studio,
   sd_server_autostart: false,
+  sync_recipes_on_boot: false,
   data_dir: Path.join(System.tmp_dir!(), "studio_test_data"),
   hf_home: Path.join(System.tmp_dir!(), "studio_test_hf_cache")
 

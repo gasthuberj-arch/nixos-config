@@ -148,4 +148,52 @@ defmodule Studio.DownloaderTest do
     assert status_map["test-preset"].cached == true
     assert [%{slot: "diffusion_model", hit: true, bytes: 1234}] = status_map["test-preset"].components
   end
+
+  test "traps exits, syncs recipes via --sync-recipes, and supports non-blocking boot sync", %{tmp: tmp} do
+    fake_script = Path.join(tmp, "sync_fetch.py")
+
+    File.write!(fake_script, """
+    import json, sys
+    assert "--sync-recipes" in sys.argv
+    idx = sys.argv.index("--sync-recipes")
+    presets = json.load(open(sys.argv[idx + 1]))
+    names = [p["name"] for p in presets]
+    assert len(names) >= 1
+    print(json.dumps({"event": "done", "synced": ["my-cached-preset"], "skipped": ["missing-preset"]}), flush=True)
+    """)
+
+    topic = "downloader_sync_#{System.unique_integer([:positive])}"
+    Phoenix.PubSub.subscribe(Studio.PubSub, topic)
+    test_pid = self()
+
+    plug = fn conn ->
+      send(test_pid, {:boot_refreshed, conn.request_path})
+      Req.Test.json(conn, %{"ok" => true})
+    end
+
+    name = :"downloader_sync_#{System.unique_integer([:positive])}"
+
+    pid =
+      start_supervised!(
+        {Downloader,
+         name: name,
+         data_dir: tmp,
+         hf_home: Path.join(tmp, "hf"),
+         python_bin: System.find_executable("python3"),
+         script_path: fake_script,
+         sync_recipes_on_boot: true,
+         sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false],
+         topic: topic}
+      )
+
+    assert {:trap_exit, true} = Process.info(pid, :trap_exit)
+
+    assert_receive {:downloader, :recipes_synced, %{"synced" => ["my-cached-preset"], "skipped" => ["missing-preset"]}},
+                   2000
+
+    assert_receive {:boot_refreshed, "/sdcpp/v1/models/refresh"}, 2000
+
+    assert {:ok, %{"synced" => ["my-cached-preset"], "skipped" => ["missing-preset"]}} =
+             Downloader.sync_recipes(name, [sample_preset()])
+  end
 end

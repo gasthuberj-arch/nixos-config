@@ -438,4 +438,263 @@ defmodule Studio.JobRunnerTest do
     assert body2["seed"] == 777
     assert_receive {:job_update, _, %{"status" => "done"}}, 1500
   end
+
+  test "ignores unsafe ref_image paths in sd payload", %{
+    tmp: tmp,
+    store: store,
+    dl: dl,
+    dl_topic: dl_topic,
+    sd_topic: sd_topic
+  } do
+    preset_name = Presets.default_preset_name()
+    write_recipe!(tmp, preset_name)
+    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+
+    secret = Path.join(tmp, "threads/secret.txt")
+    File.write!(secret, "must-not-leak")
+
+    test_pid = self()
+
+    plug = fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/sdcpp/v1/img_gen"} ->
+          {:ok, raw, conn} = Plug.Conn.read_body(conn)
+          send(test_pid, {:submitted, Jason.decode!(raw)})
+          Req.Test.json(conn, %{"job_id" => "sdjob_safe_ref", "status" => "queued"})
+
+        {"GET", "/sdcpp/v1/jobs/sdjob_safe_ref"} ->
+          Req.Test.json(conn, %{"id" => "sdjob_safe_ref", "status" => "done", "images" => [Base.encode64(@tiny_png)]})
+      end
+    end
+
+    runner = :"runner_safe_ref_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {JobRunner,
+       name: runner,
+       data_dir: tmp,
+       thread_store: store,
+       downloader: dl,
+       downloader_topic: dl_topic,
+       sd_server_topic: sd_topic,
+       poll_interval_ms: 20,
+       sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false]}
+    )
+
+    {:ok, thread} = ThreadStore.create_thread(store)
+    Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thread["id"]))
+
+    assert {:ok, _} =
+             JobRunner.enqueue(runner, thread["id"], %{
+               "prompt" => "try traversal",
+               "preset" => preset_name,
+               "input_image" => "uploads/../threads/secret.txt"
+             })
+
+    assert_receive {:submitted, body}, 1000
+    refute Map.has_key?(body, "ref_images")
+    assert_receive {:job_update, _, %{"status" => "done"}}, 1500
+  end
+
+  test "confines output_path to data_dir/outputs and explicit :allowed_output_dirs", %{
+    tmp: tmp,
+    store: store,
+    dl: dl,
+    dl_topic: dl_topic,
+    sd_topic: sd_topic
+  } do
+    preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
+    write_recipe!(tmp, preset_name)
+    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+
+    outside = Path.join(System.tmp_dir!(), "studio_jr_outside_#{System.unique_integer([:positive])}.png")
+    File.write!(outside, @tiny_png)
+
+    extra_dir = Path.join(tmp, "extra_outputs")
+    File.mkdir_p!(extra_dir)
+    extra_png = Path.join(extra_dir, "extra.png")
+    File.write!(extra_png, @tiny_png)
+
+    outputs_png = Path.join([tmp, "outputs", "raw_from_sd.png"])
+    File.write!(outputs_png, @tiny_png)
+
+    escape_link = Path.join([tmp, "outputs", "escape_link.png"])
+    File.ln_s!(outside, escape_link)
+
+    on_exit(fn -> File.rm(outside) end)
+
+    paths = :ets.new(:out_paths, [:set, :public])
+
+    plug = fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/sdcpp/v1/img_gen"} ->
+          Req.Test.json(conn, %{"job_id" => "sdjob_path", "status" => "queued"})
+
+        {"GET", "/sdcpp/v1/jobs/sdjob_path"} ->
+          [{:path, p}] = :ets.lookup(paths, :path)
+          Req.Test.json(conn, %{"id" => "sdjob_path", "status" => "done", "output_path" => p})
+      end
+    end
+
+    runner = :"runner_outpath_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {JobRunner,
+       name: runner,
+       data_dir: tmp,
+       allowed_output_dirs: [extra_dir],
+       thread_store: store,
+       downloader: dl,
+       downloader_topic: dl_topic,
+       sd_server_topic: sd_topic,
+       poll_interval_ms: 20,
+       sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false]}
+    )
+
+    {:ok, thr} = ThreadStore.create_thread(store)
+    Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thr["id"]))
+
+    # Outside path rejected
+    :ets.insert(paths, {:path, outside})
+    assert {:ok, _} = JobRunner.enqueue(runner, thr["id"], %{"prompt" => "bad1", "preset" => preset_name})
+    assert_receive {:job_update, _, %{"status" => "error", "error" => err1}}, 1500
+    assert err1 =~ "forbidden"
+
+    # Symlink escape rejected
+    :ets.insert(paths, {:path, escape_link})
+    assert {:ok, _} = JobRunner.enqueue(runner, thr["id"], %{"prompt" => "bad2", "preset" => preset_name})
+    assert_receive {:job_update, _, %{"status" => "error", "error" => err2}}, 1500
+    assert err2 =~ "forbidden"
+
+    # data_dir/outputs accepted
+    :ets.insert(paths, {:path, outputs_png})
+    assert {:ok, _} = JobRunner.enqueue(runner, thr["id"], %{"prompt" => "ok1", "preset" => preset_name})
+    assert_receive {:job_update, _, %{"status" => "done", "output_image" => rel1}}, 1500
+    assert File.read!(Path.join(tmp, rel1)) == @tiny_png
+
+    # explicit :allowed_output_dirs accepted
+    :ets.insert(paths, {:path, extra_png})
+    assert {:ok, _} = JobRunner.enqueue(runner, thr["id"], %{"prompt" => "ok2", "preset" => preset_name})
+    assert_receive {:job_update, _, %{"status" => "done", "output_image" => rel2}}, 1500
+    assert File.read!(Path.join(tmp, rel2)) == @tiny_png
+  end
+
+  test "appends numeric suffix on same-second same-seed output collision", %{
+    tmp: tmp,
+    store: store,
+    dl: dl,
+    dl_topic: dl_topic,
+    sd_topic: sd_topic
+  } do
+    preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
+    write_recipe!(tmp, preset_name)
+    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+
+    plug = fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/sdcpp/v1/img_gen"} ->
+          Req.Test.json(conn, %{"job_id" => "sdjob_col", "status" => "queued"})
+
+        {"GET", "/sdcpp/v1/jobs/sdjob_col"} ->
+          Req.Test.json(conn, %{"id" => "sdjob_col", "status" => "done", "images" => [Base.encode64(@tiny_png)]})
+      end
+    end
+
+    runner = :"runner_col_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {JobRunner,
+       name: runner,
+       data_dir: tmp,
+       thread_store: store,
+       downloader: dl,
+       downloader_topic: dl_topic,
+       sd_server_topic: sd_topic,
+       poll_interval_ms: 15,
+       sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false]}
+    )
+
+    {:ok, thr} = ThreadStore.create_thread(store)
+    Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thr["id"]))
+
+    # Pre-create collision file for current second and next second so test is deterministic
+    now = DateTime.utc_now()
+    for offset <- 0..2 do
+      stamp = now |> DateTime.add(offset, :second) |> Calendar.strftime("%Y%m%dT%H%M%SZ")
+      File.write!(Path.join([tmp, "outputs", "#{stamp}-555.png"]), "existing")
+      File.write!(Path.join([tmp, "outputs", "#{stamp}-555.json"]), ~s({"keep":true}))
+    end
+
+    assert {:ok, _} =
+             JobRunner.enqueue(runner, thr["id"], %{
+               "prompt" => "same seed",
+               "preset" => preset_name,
+               "params" => %{"seed" => 555}
+             })
+
+    assert_receive {:job_update, _, %{"status" => "done", "output_image" => rel}}, 1500
+    assert rel =~ ~r/^outputs\/\d{8}T\d{6}Z-555-2\.png$/
+    assert File.read!(Path.join(tmp, rel)) == @tiny_png
+
+    # Existing files untouched
+    for offset <- 0..2 do
+      stamp = now |> DateTime.add(offset, :second) |> Calendar.strftime("%Y%m%dT%H%M%SZ")
+      assert File.read!(Path.join([tmp, "outputs", "#{stamp}-555.png"])) == "existing"
+    end
+  end
+
+  test "skips saving orphaned output when thread is deleted before completion", %{
+    tmp: tmp,
+    store: store,
+    dl: dl,
+    dl_topic: dl_topic,
+    sd_topic: sd_topic
+  } do
+    preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
+    write_recipe!(tmp, preset_name)
+    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+
+    gate = :atomics.new(1, [])
+
+    plug = fn conn ->
+      case {conn.method, conn.request_path} do
+        {"POST", "/sdcpp/v1/img_gen"} ->
+          Req.Test.json(conn, %{"job_id" => "sdjob_del", "status" => "queued"})
+
+        {"GET", "/sdcpp/v1/jobs/sdjob_del"} ->
+          if :atomics.get(gate, 1) == 0 do
+            Req.Test.json(conn, %{"id" => "sdjob_del", "status" => "sampling", "progress" => 10})
+          else
+            Req.Test.json(conn, %{"id" => "sdjob_del", "status" => "done", "images" => [Base.encode64(@tiny_png)]})
+          end
+      end
+    end
+
+    runner = :"runner_del_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {JobRunner,
+       name: runner,
+       data_dir: tmp,
+       thread_store: store,
+       downloader: dl,
+       downloader_topic: dl_topic,
+       sd_server_topic: sd_topic,
+       poll_interval_ms: 25,
+       sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false]}
+    )
+
+    {:ok, thr} = ThreadStore.create_thread(store)
+    Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thr["id"]))
+
+    assert {:ok, _} = JobRunner.enqueue(runner, thr["id"], %{"prompt" => "vanish", "preset" => preset_name})
+    assert_receive {:job_update, _, %{"status" => "sampling"}}, 1500
+
+    :ok = ThreadStore.delete_thread(store, thr["id"])
+    :atomics.put(gate, 1, 1)
+
+    Process.sleep(100)
+    refute JobRunner.busy?(runner)
+    assert File.ls!(Path.join(tmp, "outputs")) == []
+  end
 end

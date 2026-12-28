@@ -45,7 +45,7 @@ RUN mix deps.get --only prod && mix deps.compile
 COPY app/priv ./priv
 COPY app/lib ./lib
 COPY app/assets ./assets
-RUN mix assets.deploy && mix compile && mix release
+RUN mix assets.setup && mix assets.deploy && mix compile && mix release
 
 FROM docker.io/library/ubuntu:24.04 AS runtime
 

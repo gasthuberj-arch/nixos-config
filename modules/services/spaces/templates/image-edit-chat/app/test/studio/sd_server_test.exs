@@ -34,10 +34,37 @@ defmodule Studio.SdServerTest do
 
   test "stays disabled when autostart is false" do
     name = :"sd_server_disabled_#{System.unique_integer([:positive])}"
-    start_supervised!({SdServer, name: name, autostart: false})
+    pid = start_supervised!({SdServer, name: name, autostart: false})
 
+    assert {:trap_exit, true} = Process.info(pid, :trap_exit)
     refute SdServer.ready?(name)
     assert %{status: :disabled, ready: false} = SdServer.status(name)
+  end
+
+  test "caps exponential backoff exponent so large attempt counts never raise", %{tmp: tmp} do
+    name = :"sd_server_backoff_#{System.unique_integer([:positive])}"
+    topic = "sd_server_backoff_#{System.unique_integer([:positive])}"
+    Phoenix.PubSub.subscribe(Studio.PubSub, topic)
+
+    pid =
+      start_supervised!(
+        {SdServer,
+         name: name,
+         autostart: true,
+         bin: Path.join(tmp, "does_not_exist"),
+         model_dir: Path.join(tmp, "models"),
+         initial_backoff_ms: 100,
+         max_backoff_ms: 500,
+         topic: topic}
+      )
+
+    assert_receive {:sd_server, :crashed, :enoent}, 1000
+    :sys.replace_state(pid, fn state -> %{state | attempts: 2_000} end)
+
+    send(pid, :start_server)
+    assert_receive {:sd_server, :crashed, :enoent}, 1000
+    assert Process.alive?(pid)
+    assert %{attempts: 2_001, status: :backoff} = SdServer.status(name)
   end
 
   test "spawns executable, waits for capabilities, broadcasts ready, and restarts with backoff on crash", %{

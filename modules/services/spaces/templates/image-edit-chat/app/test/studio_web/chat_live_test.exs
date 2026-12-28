@@ -333,6 +333,10 @@ defmodule StudioWeb.ChatLiveTest do
       out2 = ThreadStore.latest_output_image(thr2)
       assert out2 != out1
 
+      # Turn 3: "Edit this" rejects unsafe traversal path
+      render_hook(view, "edit_this", %{"image" => "uploads/../threads/secret.json"})
+      assert render(view) =~ "Invalid or unavailable reference image"
+
       # Turn 3: "Edit this" on turn 1 branches from out1
       view |> element("button[phx-click='edit_this'][phx-value-image='#{out1}']") |> render_click()
       assert render(view) =~ "(branched)"
@@ -484,14 +488,18 @@ defmodule StudioWeb.ChatLiveTest do
       view |> form("#composer-form", %{"prompt" => "queued job B"}) |> render_submit()
       assert ThreadStore.thread_busy?(store, thr_b["id"])
 
-      # Cancel both to settle cleanly
-      view |> element("button[phx-click='cancel_job']") |> render_click()
+      # Deleting a busy thread cancels its job before removing the thread
+      view |> element("button[phx-click='request_delete'][phx-value-id='#{thr_b["id"]}']") |> render_click()
+      view |> element("button[phx-click='confirm_delete'][phx-value-id='#{thr_b["id"]}']") |> render_click()
+      assert_patch(view, ~p"/")
+      assert {:error, :not_found} = ThreadStore.get_thread(store, thr_b["id"])
+
+      # Cancel Thread A to settle cleanly
       view |> element("a[href='/threads/#{thr_a["id"]}']") |> render_click()
       view |> element("button[phx-click='cancel_job']") |> render_click()
 
       wait_until(fn ->
-        not ThreadStore.thread_busy?(store, thr_a["id"]) and
-          not ThreadStore.thread_busy?(store, thr_b["id"])
+        not ThreadStore.thread_busy?(store, thr_a["id"])
       end)
 
       assert render(view) =~ ~s(data-busy="false")
@@ -635,13 +643,20 @@ defmodule StudioWeb.ChatLiveTest do
       view |> element("#active-cancel-download") |> render_click()
       refute Downloader.busy?(dl)
 
-      # Custom preset form writes /data/presets.json
+      # Custom preset form writes /data/presets.json including encoder/lora/sampler/extra args
       view
       |> form("#custom-preset-form", %{
         "name" => "My Custom Lab Preset",
         "mode" => "both",
         "model_repo" => "example/custom-gguf",
         "model_file" => "custom-Q4_K_M.gguf",
+        "clip_l_repo" => "example/clip",
+        "clip_l_file" => "clip_l.safetensors",
+        "t5xxl_repo" => "example/t5",
+        "t5xxl_file" => "t5.gguf",
+        "lora_scale" => "0.8",
+        "sampler" => "euler_a",
+        "extra_model_args" => "foo=bar",
         "steps" => "15",
         "cfg_scale" => "3.0",
         "guidance" => "1.5"
@@ -650,7 +665,86 @@ defmodule StudioWeb.ChatLiveTest do
 
       assert render(view) =~ "My Custom Lab Preset"
       assert File.regular?(Path.join(tmp, "presets.json"))
-      assert Presets.get("My Custom Lab Preset", data_dir: tmp)["steps"] == 15
+      saved = Presets.get("My Custom Lab Preset", data_dir: tmp)
+      assert saved["steps"] == 15
+      assert saved["clip_l_repo"] == "example/clip"
+      assert saved["clip_l_file"] == "clip_l.safetensors"
+      assert saved["t5xxl_repo"] == "example/t5"
+      assert saved["t5xxl_file"] == "t5.gguf"
+      assert saved["lora_scale"] == 0.8
+      assert saved["sampler"] == "euler_a"
+      assert saved["extra_model_args"] == "foo=bar"
+    end
+
+    test "refreshes model_statuses when downloader broadcasts :done", %{
+      conn: conn,
+      dl_topic: dl_topic
+    } do
+      {:ok, view, _html} = live(conn, ~p"/")
+      Phoenix.PubSub.broadcast(Studio.PubSub, dl_topic, {:downloader, :done, %{slug: "ideogram"}})
+
+      wait_until(fn ->
+        render(view)
+        :sys.get_state(view.pid).socket.assigns.model_statuses != %{}
+      end)
+
+      statuses = :sys.get_state(view.pid).socket.assigns.model_statuses
+      assert is_map(statuses)
+      assert Map.has_key?(statuses, Presets.slug(Presets.default_preset_name()))
+    end
+  end
+
+  describe "auto resolution for chained/branched edits" do
+    test "uses output sidecar dimensions and falls back to image_prep clamped dimensions", %{
+      conn: conn,
+      tmp: tmp,
+      store: store
+    } do
+      write_recipe!(tmp, Presets.default_preset_name())
+
+      # Case 1: output with sidecar 832x1216
+      out_sidecar = "outputs/with_sidecar.png"
+      File.write!(Path.join(tmp, out_sidecar), @tiny_png)
+      File.write!(Path.join(tmp, "outputs/with_sidecar.json"), Jason.encode!(%{"width" => 832, "height" => 1216}))
+
+      {:ok, thr1} = ThreadStore.create_thread(store)
+      {:ok, thr1} = ThreadStore.append_user_message(store, thr1["id"], %{"prompt" => "seed"})
+      u1 = List.last(thr1["messages"])
+      {:ok, _} = ThreadStore.append_assistant_message(store, thr1["id"], %{
+        "reply_to" => u1["id"],
+        "status" => "done",
+        "output_image" => out_sidecar
+      })
+
+      {:ok, view1, _html} = live(conn, ~p"/threads/#{thr1["id"]}")
+      view1 |> form("#composer-form", %{"prompt" => "chain sidecar"}) |> render_submit()
+      assert_receive {:sd_submitted, _job1, payload1}, 1000
+      assert payload1["width"] == 832
+      assert payload1["height"] == 1216
+
+      # Case 2: output without sidecar (2048x1024 -> clamped to 1024x512)
+      out_no_sidecar = "outputs/no_sidecar.png"
+      python = System.find_executable("python3")
+      {_, 0} = System.cmd(python, [
+        "-c",
+        "from PIL import Image; import sys; Image.new('RGB', (2048, 1024)).save(sys.argv[1], 'PNG')",
+        Path.join(tmp, out_no_sidecar)
+      ])
+
+      {:ok, thr2} = ThreadStore.create_thread(store)
+      {:ok, thr2} = ThreadStore.append_user_message(store, thr2["id"], %{"prompt" => "seed"})
+      u2 = List.last(thr2["messages"])
+      {:ok, _} = ThreadStore.append_assistant_message(store, thr2["id"], %{
+        "reply_to" => u2["id"],
+        "status" => "done",
+        "output_image" => out_no_sidecar
+      })
+
+      {:ok, view2, _html} = live(conn, ~p"/threads/#{thr2["id"]}")
+      view2 |> form("#composer-form", %{"prompt" => "chain fallback"}) |> render_submit()
+      assert_receive {:sd_submitted, _job2, payload2}, 1000
+      assert payload2["width"] == 1024
+      assert payload2["height"] == 512
     end
   end
 

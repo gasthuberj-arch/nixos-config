@@ -16,19 +16,21 @@ echo "==> Waiting for '${SLUG}' to reach state 'running' (up to 120s)..."
 ready=0
 for _ in $(seq 1 60); do
   status_json="$(spaces list --json)"
-  if printf '%s\n' "$status_json" | awk -v slug="$SLUG" '
-    /"slug"/ { found = ($0 ~ "\"" slug "\"") }
-    found && /"state"/ { if ($0 ~ /"running"/) { ok = 1; exit 0 }; found = 0 }
-    END { exit (ok ? 0 : 1) }
-  '; then
+  state="$(printf '%s' "$status_json" | python3 -c '
+import json, sys
+slug = sys.argv[1]
+data = json.load(sys.stdin)
+items = data if isinstance(data, list) else data.get("spaces", [])
+for item in items:
+    if isinstance(item, dict) and item.get("slug") == slug:
+        print(item.get("state") or "")
+        break
+' "$SLUG")"
+  if [ "$state" = "running" ]; then
     ready=1
     break
   fi
-  if printf '%s\n' "$status_json" | awk -v slug="$SLUG" '
-    /"slug"/ { found = ($0 ~ "\"" slug "\"") }
-    found && /"state"/ { if ($0 ~ /"error"/) { ok = 1; exit 0 }; found = 0 }
-    END { exit (ok ? 0 : 1) }
-  '; then
+  if [ "$state" = "error" ]; then
     echo "ERROR: Space '${SLUG}' entered state 'error'." >&2
     printf '%s\n' "$status_json" >&2
     spaces logs --tail 80 "$SLUG" >&2 || true

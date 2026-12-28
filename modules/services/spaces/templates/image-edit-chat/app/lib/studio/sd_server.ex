@@ -64,6 +64,8 @@ defmodule Studio.SdServer do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     autostart =
       Keyword.get_lazy(opts, :autostart, fn ->
         Application.get_env(:studio, :sd_server_autostart, false)
@@ -241,9 +243,11 @@ defmodule Studio.SdServer do
   end
 
   defp schedule_restart(state) do
+    exp = min(state.attempts, 10)
+
     delay =
       min(
-        round(state.initial_backoff_ms * :math.pow(2, state.attempts)),
+        round(state.initial_backoff_ms * :math.pow(2, exp)),
         state.max_backoff_ms
       )
 
@@ -277,7 +281,7 @@ defmodule Studio.SdServer do
   end
 
   defp safe_close_port(port) do
-    case :erlang.port_info(port, :os_pid) do
+    case Port.info(port, :os_pid) do
       {:os_pid, os_pid} ->
         System.cmd("kill", ["-TERM", to_string(os_pid)], stderr_to_stdout: true)
 

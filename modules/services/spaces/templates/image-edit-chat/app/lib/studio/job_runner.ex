@@ -15,7 +15,7 @@ defmodule Studio.JobRunner do
   use GenServer
   require Logger
 
-  alias Studio.{AtomicFile, Downloader, Presets, SdClient, SdServer, ThreadStore}
+  alias Studio.{AtomicFile, Downloader, MediaPath, Presets, SdClient, SdServer, ThreadStore}
 
   @global_topic "jobs"
   @max_seed 2_147_483_647
@@ -96,8 +96,13 @@ defmodule Studio.JobRunner do
     Phoenix.PubSub.subscribe(pubsub, sd_topic)
     Phoenix.PubSub.subscribe(pubsub, dl_topic)
 
+    data_dir = Keyword.get(opts, :data_dir) || Application.fetch_env!(:studio, :data_dir)
+    default_outputs_dir = Path.join(data_dir, "outputs")
+    extra_output_dirs = Keyword.get(opts, :allowed_output_dirs, [])
+
     state = %{
-      data_dir: Keyword.get(opts, :data_dir) || Application.fetch_env!(:studio, :data_dir),
+      data_dir: data_dir,
+      allowed_output_dirs: [default_outputs_dir | extra_output_dirs],
       thread_store: Keyword.get(opts, :thread_store, ThreadStore),
       downloader: Keyword.get(opts, :downloader, Downloader),
       pubsub: pubsub,
@@ -511,28 +516,34 @@ defmodule Studio.JobRunner do
     elapsed_sec =
       Float.round(max(System.monotonic_time(:millisecond) - active.started_at, 0) / 1000.0, 2)
 
-    case extract_png_bytes(resp) do
-      {:ok, png_bytes} ->
-        rel_path = save_output_with_sidecar(state.data_dir, active, png_bytes, elapsed_sec)
+    case ThreadStore.get_thread(state.thread_store, active.thread_id) do
+      {:ok, _thread} ->
+        case extract_png_bytes(resp, state.allowed_output_dirs) do
+          {:ok, png_bytes} ->
+            rel_path = save_output_with_sidecar(state.data_dir, active, png_bytes, elapsed_sec)
 
-        finish_message(state, active, %{
-          "status" => "done",
-          "stage" => "done",
-          "progress" => 100,
-          "output_image" => rel_path,
-          "seed" => active.seed,
-          "elapsed_sec" => elapsed_sec,
-          "error" => nil,
-          "finished_at" => iso_now()
-        })
+            finish_message(state, active, %{
+              "status" => "done",
+              "stage" => "done",
+              "progress" => 100,
+              "output_image" => rel_path,
+              "seed" => active.seed,
+              "elapsed_sec" => elapsed_sec,
+              "error" => nil,
+              "finished_at" => iso_now()
+            })
+
+          {:error, reason} ->
+            finish_message(state, active, %{
+              "status" => "error",
+              "stage" => "error",
+              "error" => "Could not decode output image: #{inspect_reason(reason)}",
+              "finished_at" => iso_now()
+            })
+        end
 
       {:error, reason} ->
-        finish_message(state, active, %{
-          "status" => "error",
-          "stage" => "error",
-          "error" => "Could not decode output image: #{inspect_reason(reason)}",
-          "finished_at" => iso_now()
-        })
+        Logger.info("Skipping output save for missing thread #{active.thread_id}: #{inspect(reason)}")
     end
 
     {:noreply, maybe_start_next(clear_poll_timer(%{state | active: nil}))}
@@ -578,11 +589,13 @@ defmodule Studio.JobRunner do
           nil
 
         rel ->
-          abs = Path.join(data_dir, rel)
-
-          case File.read(abs) do
-            {:ok, bytes} -> ["data:image/png;base64," <> Base.encode64(bytes)]
-            _ -> nil
+          with {:ok, abs} <- MediaPath.resolve_safe(data_dir, rel),
+               {:ok, bytes} <- File.read(abs) do
+            ["data:image/png;base64," <> Base.encode64(bytes)]
+          else
+            {:error, reason} ->
+              Logger.warning("Skipping unsafe or unreadable ref_image #{inspect(rel)}: #{inspect(reason)}")
+              nil
           end
       end
 
@@ -604,12 +617,13 @@ defmodule Studio.JobRunner do
   end
 
   defp save_output_with_sidecar(data_dir, active, png_bytes, elapsed_sec) do
+    outputs_dir = Path.join(data_dir, "outputs")
     stamp = DateTime.utc_now() |> Calendar.strftime("%Y%m%dT%H%M%SZ")
-    stem = "#{stamp}-#{active.seed}"
+    stem = unique_output_stem(outputs_dir, "#{stamp}-#{active.seed}")
     filename = "#{stem}.png"
     rel_path = "outputs/#{filename}"
-    png_path = Path.join([data_dir, "outputs", filename])
-    json_path = Path.join([data_dir, "outputs", "#{stem}.json"])
+    png_path = Path.join(outputs_dir, filename)
+    json_path = Path.join(outputs_dir, "#{stem}.json")
 
     AtomicFile.write!(png_path, png_bytes)
 
@@ -644,11 +658,30 @@ defmodule Studio.JobRunner do
     rel_path
   end
 
-  defp extract_png_bytes(%{"images" => [first | _]}), do: decode_image_entry(first)
-  defp extract_png_bytes(%{"data" => [first | _]}), do: decode_image_entry(first)
-  defp extract_png_bytes(%{"image" => img}), do: decode_image_entry(img)
-  defp extract_png_bytes(%{"output_path" => path}) when is_binary(path), do: File.read(path)
-  defp extract_png_bytes(_), do: {:error, :missing_image}
+  defp unique_output_stem(outputs_dir, base_stem, counter \\ 1) do
+    candidate = if counter == 1, do: base_stem, else: "#{base_stem}-#{counter}"
+    png_path = Path.join(outputs_dir, "#{candidate}.png")
+    json_path = Path.join(outputs_dir, "#{candidate}.json")
+
+    if File.exists?(png_path) or File.exists?(json_path) do
+      unique_output_stem(outputs_dir, base_stem, counter + 1)
+    else
+      candidate
+    end
+  end
+
+  defp extract_png_bytes(%{"images" => [first | _]}, _allowed_dirs), do: decode_image_entry(first)
+  defp extract_png_bytes(%{"data" => [first | _]}, _allowed_dirs), do: decode_image_entry(first)
+  defp extract_png_bytes(%{"image" => img}, _allowed_dirs), do: decode_image_entry(img)
+
+  defp extract_png_bytes(%{"output_path" => path}, allowed_dirs) when is_binary(path) do
+    case MediaPath.confine_to_dirs(path, allowed_dirs) do
+      {:ok, safe_path} -> File.read(safe_path)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp extract_png_bytes(_, _allowed_dirs), do: {:error, :missing_image}
 
   defp decode_image_entry(%{"b64_json" => b64}) when is_binary(b64), do: decode_base64(b64)
   defp decode_image_entry(%{"url" => url}) when is_binary(url), do: decode_base64(url)

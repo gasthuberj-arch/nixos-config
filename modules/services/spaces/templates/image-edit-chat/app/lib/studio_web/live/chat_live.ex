@@ -8,7 +8,7 @@ defmodule StudioWeb.ChatLive do
 
   use StudioWeb, :live_view
 
-  alias Studio.{Downloader, JobRunner, Presets, ThreadStore}
+  alias Studio.{Downloader, JobRunner, MediaPath, Presets, ThreadStore}
 
   @resolution_options [
     {"Auto (match input aspect)", "auto"},
@@ -219,12 +219,14 @@ defmodule StudioWeb.ChatLive do
   end
 
   def handle_event("confirm_delete", %{"id" => id}, socket) do
+    _ = JobRunner.cancel(socket.assigns.cfg.job_runner, id)
     _ = ThreadStore.delete_thread(socket.assigns.cfg.thread_store, id)
 
     socket =
       socket
       |> assign(confirm_delete_id: nil)
       |> refresh_threads()
+      |> refresh_busy()
 
     if socket.assigns.thread_id == id do
       {:noreply, push_patch(socket, to: ~p"/")}
@@ -342,16 +344,27 @@ defmodule StudioWeb.ChatLive do
   end
 
   def handle_event("edit_this", %{"image" => image}, socket) do
-    {:noreply,
-     assign(socket,
-       branch_image: image,
-       attached_upload: nil,
-       detach: false,
-       upload_error: nil,
-       composer_error: nil,
-       lightbox_msg_id: nil,
-       lightbox_zoomed: false
-     )}
+    case MediaPath.resolve_safe(socket.assigns.cfg.data_dir, image) do
+      {:ok, _abs_path} ->
+        {:noreply,
+         assign(socket,
+           branch_image: image,
+           attached_upload: nil,
+           detach: false,
+           upload_error: nil,
+           composer_error: nil,
+           lightbox_msg_id: nil,
+           lightbox_zoomed: false
+         )}
+
+      {:error, _reason} ->
+        {:noreply,
+         assign(socket,
+           composer_error: "Invalid or unavailable reference image.",
+           lightbox_msg_id: nil,
+           lightbox_zoomed: false
+         )}
+    end
   end
 
   def handle_event("regenerate", %{"msg-id" => msg_id}, socket) do
@@ -527,6 +540,18 @@ defmodule StudioWeb.ChatLive do
       end
 
     {:noreply, refresh_busy(socket)}
+  end
+
+  def handle_info({:downloader, :done, _payload}, socket) do
+    dl_state = safe_dl_status(socket.assigns.cfg.downloader)
+
+    socket =
+      socket
+      |> assign(dl_state: dl_state)
+      |> refresh_busy()
+      |> refresh_model_statuses()
+
+    {:noreply, socket}
   end
 
   def handle_info({:downloader, _event, _payload}, socket) do
@@ -854,7 +879,13 @@ defmodule StudioWeb.ChatLive do
             {assigns.attached_upload.suggested_width, assigns.attached_upload.suggested_height}
 
           true ->
-            {768, 768}
+            case effective_ref(assigns) do
+              {source, rel} when source in [:chain, :branch] and is_binary(rel) ->
+                resolve_ref_dimensions(assigns.cfg, rel)
+
+              _ ->
+                {768, 768}
+            end
         end
 
       spec when is_binary(spec) ->
@@ -872,6 +903,66 @@ defmodule StudioWeb.ChatLive do
       _ ->
         {768, 768}
     end
+  end
+
+  defp resolve_ref_dimensions(cfg, rel) do
+    case MediaPath.resolve_safe(cfg.data_dir, rel) do
+      {:ok, abs_path} ->
+        case read_sidecar_dimensions(rel, abs_path) do
+          {:ok, dims} -> dims
+          :error -> probe_image_dimensions(cfg, abs_path)
+        end
+
+      {:error, _} ->
+        {768, 768}
+    end
+  end
+
+  defp read_sidecar_dimensions("outputs/" <> _, abs_path) do
+    sidecar = Path.rootname(abs_path) <> ".json"
+
+    with {:ok, raw} <- File.read(sidecar),
+         {:ok, %{"width" => w, "height" => h}} <- Jason.decode(raw),
+         true <- is_integer(w) and w > 0 and is_integer(h) and h > 0 do
+      {:ok, {w, h}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp read_sidecar_dimensions(_rel, _abs_path), do: :error
+
+  defp probe_image_dimensions(cfg, abs_path) do
+    py = """
+    import json, os, sys
+    from PIL import Image, ImageOps
+    script_dir = os.path.dirname(os.path.abspath(sys.argv[1]))
+    sys.path.insert(0, script_dir)
+    import image_prep
+    with Image.open(sys.argv[2]) as img:
+        w, h = ImageOps.exif_transpose(img).size
+    sw, sh = image_prep.suggest_dimensions(w, h, max_side=1024, min_side=256, multiple=16)
+    print(json.dumps({"width": sw, "height": sh}))
+    """
+
+    case System.cmd(cfg.python_bin, ["-c", py, cfg.image_prep_script, abs_path],
+           stderr_to_stdout: true
+         ) do
+      {output, 0} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"width" => w, "height" => h}}
+          when is_integer(w) and is_integer(h) and w > 0 and h > 0 ->
+            {w, h}
+
+          _ ->
+            {768, 768}
+        end
+
+      _ ->
+        {768, 768}
+    end
+  rescue
+    _ -> {768, 768}
   end
 
   # View helpers

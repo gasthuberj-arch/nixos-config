@@ -68,10 +68,24 @@ defmodule Studio.Downloader do
     run_status_cmd(cfg, presets, opts)
   end
 
+  @doc """
+  Non-destructively symlinks cached weights and writes `sd-server` recipes for
+  `presets` (defaults to `Studio.Presets.list/1`) via `hf_fetch.py --sync-recipes`.
+  """
+  @spec sync_recipes(GenServer.server(), [map()] | nil) ::
+          {:ok, map()} | {:error, term()}
+  def sync_recipes(server \\ __MODULE__, presets \\ nil) do
+    cfg = GenServer.call(server, :config)
+    presets = presets || Presets.list(data_dir: cfg.data_dir)
+    run_sync_recipes_cmd(cfg, presets)
+  end
+
   # GenServer callbacks
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     data_dir = Keyword.get(opts, :data_dir) || Application.fetch_env!(:studio, :data_dir)
     hf_home = Keyword.get(opts, :hf_home) || Application.get_env(:studio, :hf_home, "/cache/huggingface")
 
@@ -81,6 +95,11 @@ defmodule Studio.Downloader do
 
     script_path = Keyword.get(opts, :script_path) || Path.join(scripts_dir, "hf_fetch.py")
     python_bin = Keyword.get(opts, :python_bin) || System.find_executable("python3") || "python3"
+
+    sync_recipes_on_boot =
+      Keyword.get_lazy(opts, :sync_recipes_on_boot, fn ->
+        Application.get_env(:studio, :sync_recipes_on_boot, true)
+      end)
 
     state = %{
       data_dir: data_dir,
@@ -102,6 +121,10 @@ defmodule Studio.Downloader do
       line_buf: "",
       log_lines: []
     }
+
+    if sync_recipes_on_boot do
+      send(self(), :sync_recipes_on_boot)
+    end
 
     {:ok, state}
   end
@@ -232,6 +255,33 @@ defmodule Studio.Downloader do
     {:noreply, new_state}
   end
 
+  def handle_info(:sync_recipes_on_boot, state) do
+    cfg = Map.take(state, [:data_dir, :hf_home, :python_bin, :script_path])
+    sd_client_opts = state.sd_client_opts
+    pubsub = state.pubsub
+    topic = state.topic
+
+    Task.start(fn ->
+      presets = Presets.list(data_dir: cfg.data_dir)
+
+      case run_sync_recipes_cmd(cfg, presets) do
+        {:ok, %{"synced" => synced} = summary} ->
+          Logger.info("Startup recipe sync complete: #{length(synced)} synced, #{length(summary["skipped"] || [])} skipped")
+
+          if synced != [] do
+            refresh_sd_server(sd_client_opts)
+          end
+
+          Phoenix.PubSub.broadcast(pubsub, topic, {:downloader, :recipes_synced, summary})
+
+        {:error, reason} ->
+          Logger.warning("Startup recipe sync failed: #{inspect(reason)}")
+      end
+    end)
+
+    {:noreply, state}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
@@ -324,6 +374,46 @@ defmodule Studio.Downloader do
     after
       File.rm(tmp_file)
     end
+  end
+
+  defp run_sync_recipes_cmd(cfg, presets) do
+    tmp_file = write_temp_json!(cfg.data_dir, "sync_recipes", presets)
+
+    env = [
+      {"DATA_DIR", cfg.data_dir},
+      {"HF_HOME", cfg.hf_home}
+    ]
+
+    args = [cfg.script_path, "--sync-recipes", tmp_file, "--data-dir", cfg.data_dir, "--hf-home", cfg.hf_home]
+
+    try do
+      case System.cmd(cfg.python_bin, args, env: env, stderr_to_stdout: true) do
+        {output, 0} ->
+          {:ok, parse_sync_recipes_output(output)}
+
+        {output, code} ->
+          {:error, {:sync_recipes_failed, code, String.trim(output)}}
+      end
+    after
+      File.rm(tmp_file)
+    end
+  end
+
+  defp parse_sync_recipes_output(output) do
+    output
+    |> String.split("\n", trim: true)
+    |> Enum.reduce(%{"synced" => [], "skipped" => []}, fn line, acc ->
+      case Jason.decode(line) do
+        {:ok, %{"event" => "done"} = ev} ->
+          %{
+            "synced" => ev["synced"] || [],
+            "skipped" => ev["skipped"] || []
+          }
+
+        _ ->
+          acc
+      end
+    end)
   end
 
   defp parse_status_output(output, presets) do
@@ -428,7 +518,7 @@ defmodule Studio.Downloader do
   defp broadcast(state, event), do: Phoenix.PubSub.broadcast(state.pubsub, state.topic, event)
 
   defp safe_close_port(port) do
-    case :erlang.port_info(port, :os_pid) do
+    case Port.info(port, :os_pid) do
       {:os_pid, os_pid} ->
         System.cmd("kill", ["-TERM", to_string(os_pid)], stderr_to_stdout: true)
 

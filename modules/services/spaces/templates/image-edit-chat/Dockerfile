@@ -22,7 +22,7 @@ RUN git clone --depth 1 --branch "${SD_CPP_REF}" --recurse-submodules --shallow-
       -DBUILD_SHARED_LIBS=OFF \
     && cmake --build /src/build --target sd-server --parallel "${BUILD_JOBS}"
 
-FROM docker.io/hexpm/elixir:1.18.3-erlang-27.3.4-ubuntu-noble-20250404 AS elixir-builder
+FROM docker.io/hexpm/elixir:1.18.3-erlang-27.3.4.3-ubuntu-noble-20250925 AS elixir-builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 ENV MIX_ENV=prod

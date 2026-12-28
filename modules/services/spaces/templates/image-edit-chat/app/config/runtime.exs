@@ -8,8 +8,8 @@ data_dir = System.get_env("DATA_DIR") || Application.get_env(:studio, :data_dir,
 sd_server_port = String.to_integer(System.get_env("SD_SERVER_PORT") || "8368")
 sd_server_url = System.get_env("SD_SERVER_URL") || "http://127.0.0.1:#{sd_server_port}"
 sd_server_bin = System.get_env("SD_SERVER_BIN") || "/usr/local/bin/sd-server"
-sd_model_dir = System.get_env("SD_MODEL_DIR") || Path.join(data_dir, "sd-models")
 hf_home = System.get_env("HF_HOME") || "/cache/huggingface"
+sd_model_dir = System.get_env("SD_MODEL_DIR") || hf_home
 scripts_dir = System.get_env("SCRIPTS_DIR") || Application.get_env(:studio, :scripts_dir)
 
 parse_bool = fn

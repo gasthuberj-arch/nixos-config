@@ -16,16 +16,17 @@ echo "==> Waiting for '${SLUG}' to reach state 'running' (up to 120s)..."
 ready=0
 for _ in $(seq 1 60); do
   status_json="$(spaces list --json)"
-  state="$(printf '%s' "$status_json" | python3 -c '
-import json, sys
-slug = sys.argv[1]
-data = json.load(sys.stdin)
-items = data if isinstance(data, list) else data.get("spaces", [])
-for item in items:
-    if isinstance(item, dict) and item.get("slug") == slug:
-        print(item.get("state") or "")
-        break
-' "$SLUG")"
+  state="$(printf '%s\n' "$status_json" | awk -v slug="$SLUG" '
+    index($0, "\"slug\": \"" slug "\"") > 0 { found = 1; next }
+    found && match($0, /"state"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/.*"state"[[:space:]]*:[[:space:]]*"/, "", s)
+      sub(/"$/, "", s)
+      print s
+      exit 0
+    }
+    found && /}/ { found = 0 }
+  ')"
   if [ "$state" = "running" ]; then
     ready=1
     break

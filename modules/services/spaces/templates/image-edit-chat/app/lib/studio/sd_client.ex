@@ -72,23 +72,65 @@ defmodule Studio.SdClient do
   def build_img_gen_payload(params) when is_map(params) do
     p = Map.new(params, fn {k, v} -> {to_string(k), v} end)
 
+    cfg_scale = p["cfg_scale"] || 1.0
+    guidance_val = p["guidance"]
+
+    guidance =
+      %{"txt_cfg" => cfg_scale}
+      |> then(fn g ->
+        if is_number(guidance_val) and guidance_val > 0 do
+          Map.put(g, "distilled_guidance", guidance_val)
+        else
+          g
+        end
+      end)
+
+    sample_params = %{
+      "sample_steps" => p["sample_steps"] || p["steps"] || 20,
+      "sample_method" => p["sample_method"] || p["sampler"] || "euler",
+      "guidance" => guidance
+    }
+
+    model =
+      case p["model"] do
+        %{} = m -> m
+        val -> case blank_to_nil(val) do
+                 nil -> nil
+                 recipe_id -> %{"recipe" => recipe_id}
+               end
+      end
+
+    lora =
+      case non_empty_list(p["lora"]) do
+        nil ->
+          nil
+
+        list ->
+          Enum.map(list, fn
+            %{} = item ->
+              m = Map.new(item, fn {k, v} -> {to_string(k), v} end)
+              mult = m["multiplier"] || m["scale"] || 1.0
+              %{"path" => m["path"], "multiplier" => mult}
+
+            other ->
+              other
+          end)
+      end
+
     base = %{
       "prompt" => sanitize_prompt(p["prompt"] || ""),
       "negative_prompt" => sanitize_prompt(p["negative_prompt"] || ""),
       "width" => p["width"] || 768,
       "height" => p["height"] || 768,
-      "sample_steps" => p["sample_steps"] || p["steps"] || 20,
-      "cfg_scale" => p["cfg_scale"] || 1.0,
-      "sample_method" => p["sample_method"] || p["sampler"] || "euler",
-      "seed" => p["seed"] || -1
+      "seed" => p["seed"] || -1,
+      "output_format" => p["output_format"] || "png",
+      "sample_params" => sample_params
     }
 
     base
-    |> maybe_put("model", blank_to_nil(p["model"]))
-    |> maybe_put("guidance", p["guidance"])
-    |> maybe_put("lora", non_empty_list(p["lora"]))
+    |> maybe_put("model", model)
+    |> maybe_put("lora", lora)
     |> maybe_put("ref_images", non_empty_list(p["ref_images"]))
-    |> maybe_put("model_args", blank_to_nil(p["model_args"]))
   end
 
   @doc "Removes `<lora:...>` tags from prompt text and normalizes whitespace."

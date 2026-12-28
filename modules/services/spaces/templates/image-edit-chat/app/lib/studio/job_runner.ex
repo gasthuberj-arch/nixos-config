@@ -97,11 +97,16 @@ defmodule Studio.JobRunner do
     Phoenix.PubSub.subscribe(pubsub, dl_topic)
 
     data_dir = Keyword.get(opts, :data_dir) || Application.fetch_env!(:studio, :data_dir)
+    sd_model_dir =
+      Keyword.get(opts, :sd_model_dir) ||
+        Application.get_env(:studio, :sd_model_dir) ||
+        Path.join(data_dir, "sd-models")
     default_outputs_dir = Path.join(data_dir, "outputs")
     extra_output_dirs = Keyword.get(opts, :allowed_output_dirs, [])
 
     state = %{
       data_dir: data_dir,
+      sd_model_dir: sd_model_dir,
       allowed_output_dirs: [default_outputs_dir | extra_output_dirs],
       thread_store: Keyword.get(opts, :thread_store, ThreadStore),
       downloader: Keyword.get(opts, :downloader, Downloader),
@@ -384,7 +389,7 @@ defmodule Studio.JobRunner do
         job = %{job | started_at: System.monotonic_time(:millisecond)}
         state = %{state | queue: rest, active: job}
 
-        if recipe_ready?(state.data_dir, job.preset_slug) do
+        if recipe_ready?(state.sd_model_dir, job.preset_slug) do
           submit_to_sd(state)
         else
           start_download(state)
@@ -697,8 +702,8 @@ defmodule Studio.JobRunner do
 
   defp decode_base64(raw), do: Base.decode64(raw)
 
-  defp recipe_ready?(data_dir, slug) do
-    File.regular?(Path.join([data_dir, "sd-models", "recipes", "#{slug}.json"]))
+  defp recipe_ready?(sd_model_dir, slug) do
+    File.regular?(Path.join([sd_model_dir, "recipes", "#{slug}.json"]))
   end
 
   defp merge_params(preset, attrs) do

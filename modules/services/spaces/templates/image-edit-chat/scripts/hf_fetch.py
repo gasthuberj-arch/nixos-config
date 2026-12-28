@@ -226,20 +226,35 @@ def _configured_components(preset: dict[str, Any]) -> list[tuple[str, str, str, 
     return items
 
 
-def _ensure_symlink(link_path: Path, target_path: Path) -> None:
+def _ensure_link(link_path: Path, target_path: Path, prefer_hardlink: bool = False) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
-    if link_path.is_symlink():
+    resolved = target_path.resolve() if prefer_hardlink else target_path
+
+    if prefer_hardlink and link_path.exists() and not link_path.is_symlink():
         try:
-            if os.readlink(link_path) == str(target_path):
+            if os.path.samefile(link_path, resolved):
                 return
         except OSError:
             pass
+    elif not prefer_hardlink and link_path.is_symlink():
+        try:
+            if os.readlink(link_path) == str(resolved):
+                return
+        except OSError:
+            pass
+
     fd, tmp_name = tempfile.mkstemp(prefix=".link_", dir=link_path.parent)
     os.close(fd)
     tmp_path = Path(tmp_name)
     tmp_path.unlink(missing_ok=True)
     try:
-        tmp_path.symlink_to(target_path)
+        if prefer_hardlink:
+            try:
+                os.link(resolved, tmp_path)
+            except OSError:
+                tmp_path.symlink_to(target_path)
+        else:
+            tmp_path.symlink_to(target_path)
         os.replace(tmp_path, link_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -256,6 +271,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -263,31 +279,36 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 def build_recipe(preset: dict[str, Any], slot_relpaths: dict[str, str]) -> dict[str, Any]:
-    """Build an sd-server recipe JSON dict from a preset and resolved relative paths."""
+    """Build an sd-server v1 recipe JSON dict matching model_catalog.cpp."""
     name = str(preset.get("name") or preset.get("slug") or "preset").strip()
+    slug = slugify(str(preset.get("slug") or name))
     mode = str(preset.get("mode") or "both").strip().lower()
-    slots = [slot for _, slot, _, required in COMPONENTS if required and slot in slot_relpaths]
+    active_slots = [slot for _, slot, _, required in COMPONENTS if required and slot in slot_relpaths]
     features = ["ref_images"] if mode in ("edit", "both") else []
+
+    defaults: dict[str, Any] = {
+        "steps": int(preset.get("steps") or 20),
+        "cfg_scale": float(preset.get("cfg_scale") if preset.get("cfg_scale") is not None else 1.0),
+        "sampling_method": str(preset.get("sampler") or "euler"),
+    }
+    guidance = preset.get("guidance")
+    if guidance is not None and float(guidance) > 0:
+        defaults["distilled_guidance"] = float(guidance)
 
     recipe: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "id": slug,
         "name": name,
-        "slots": slots,
-        "required_slots": list(slots),
-        "features": features,
+        "slots": [{"id": slot, "required": True} for slot in active_slots],
+        "models": {slot: slot_relpaths[slot] for slot in active_slots},
+        "defaults": defaults,
     }
-    for slot in slots:
-        recipe[slot] = slot_relpaths[slot]
-
-    recipe["sample_params"] = {
-        "sample_method": str(preset.get("sampler") or "euler"),
-        "sample_steps": int(preset.get("steps") or 20),
-        "cfg_scale": float(preset.get("cfg_scale") if preset.get("cfg_scale") is not None else 1.0),
-    }
+    if features:
+        recipe["features"] = features
 
     extra_model_args = str(preset.get("extra_model_args") or "").strip()
     if extra_model_args:
-        recipe["model_args"] = extra_model_args
+        recipe["context"] = {"model_args": extra_model_args}
 
     return recipe
 
@@ -433,6 +454,11 @@ def cmd_status(args: argparse.Namespace, hf_home: Path, token: str | None) -> in
     return 0
 
 
+def _resolve_model_dir(args: argparse.Namespace, data_dir: Path) -> Path:
+    raw = (getattr(args, "model_dir", None) or os.environ.get("SD_MODEL_DIR") or "").strip()
+    return Path(raw) if raw else data_dir / "sd-models"
+
+
 def cmd_fetch(args: argparse.Namespace, hf_home: Path, data_dir: Path, token: str | None) -> int:
     preset_list = _normalize_presets(_load_json_arg(args.fetch))
     if len(preset_list) != 1:
@@ -440,7 +466,7 @@ def cmd_fetch(args: argparse.Namespace, hf_home: Path, data_dir: Path, token: st
     preset = preset_list[0]
     name = str(preset.get("name") or preset.get("slug") or "preset")
     slug = slugify(str(preset.get("slug") or name))
-    sd_models_dir = data_dir / "sd-models"
+    sd_models_dir = _resolve_model_dir(args, data_dir)
 
     slot_relpaths: dict[str, str] = {}
     files_map: dict[str, str] = {}
@@ -511,7 +537,7 @@ def cmd_fetch(args: argparse.Namespace, hf_home: Path, data_dir: Path, token: st
 
         safe_name = sanitize_filename(exact)
         link_path = sd_models_dir / subdir / safe_name
-        _ensure_symlink(link_path, resolved_path)
+        _ensure_link(link_path, resolved_path, prefer_hardlink=(subdir == "loras"))
         rel_path = f"{subdir}/{safe_name}"
         slot_relpaths[slot] = rel_path
         files_map[slot] = str(link_path)
@@ -567,7 +593,7 @@ def cmd_sync_recipes(
     else:
         presets = _normalize_presets(_load_json_arg(args.sync_recipes))
 
-    sd_models_dir = data_dir / "sd-models"
+    sd_models_dir = _resolve_model_dir(args, data_dir)
     synced: list[str] = []
     skipped: list[str] = []
 
@@ -619,7 +645,7 @@ def cmd_sync_recipes(
         for slot, subdir, picked, target, _ in resolved:
             safe_name = sanitize_filename(picked)
             link_path = sd_models_dir / subdir / safe_name
-            _ensure_symlink(link_path, target)
+            _ensure_link(link_path, target, prefer_hardlink=(subdir == "loras"))
             slot_relpaths[slot] = f"{subdir}/{safe_name}"
             _emit(
                 {
@@ -687,6 +713,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--hf-home",
         default=os.environ.get("HF_HOME", "/cache/huggingface"),
         help="Hugging Face cache directory (defaults to HF_HOME or /cache/huggingface).",
+    )
+    parser.add_argument(
+        "--model-dir",
+        default=os.environ.get("SD_MODEL_DIR", ""),
+        help="sd-server model root directory (defaults to SD_MODEL_DIR or <data-dir>/sd-models).",
     )
     return parser
 

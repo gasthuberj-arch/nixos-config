@@ -64,11 +64,37 @@ defmodule Studio.SdClientTest do
     assert_receive {:img_gen_body, "POST", "/sdcpp/v1/img_gen", body}
     assert body["prompt"] == "make it blue sky"
     refute String.contains?(body["prompt"], "<lora:")
+    assert body["model"] == %{"recipe" => "ideogram-4-6-dev-3-step-distill-lora-q4-k-m-fast-edit-t2i"}
     assert body["lora"] == [%{"path" => "ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors", "multiplier" => 1.0}]
     assert body["ref_images"] == ["data:image/png;base64,AAAA"]
-    assert body["model_args"] == "qwen_image_zero_cond_t=true"
-    assert body["sample_steps"] == 3
-    assert body["sample_method"] == "euler"
+    assert body["output_format"] == "png"
+    assert body["sample_params"] == %{
+             "sample_steps" => 3,
+             "sample_method" => "euler",
+             "guidance" => %{"txt_cfg" => 1.0}
+           }
+    refute Map.has_key?(body, "model_args")
+  end
+
+  test "includes distilled_guidance when guidance > 0 and normalizes lora scale to multiplier" do
+    body =
+      SdClient.build_img_gen_payload(%{
+        "model" => "flux-kontext",
+        "prompt" => "blue shirt",
+        "steps" => 20,
+        "cfg_scale" => 1.0,
+        "guidance" => 2.5,
+        "sampler" => "euler",
+        "lora" => [%{"path" => "foo.safetensors", "scale" => 0.75}]
+      })
+
+    assert body["model"] == %{"recipe" => "flux-kontext"}
+    assert body["sample_params"] == %{
+             "sample_steps" => 20,
+             "sample_method" => "euler",
+             "guidance" => %{"txt_cfg" => 1.0, "distilled_guidance" => 2.5}
+           }
+    assert body["lora"] == [%{"path" => "foo.safetensors", "multiplier" => 0.75}]
   end
 
   test "polls job status and cancels job" do

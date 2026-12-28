@@ -88,6 +88,10 @@ defmodule Studio.Downloader do
 
     data_dir = Keyword.get(opts, :data_dir) || Application.fetch_env!(:studio, :data_dir)
     hf_home = Keyword.get(opts, :hf_home) || Application.get_env(:studio, :hf_home, "/cache/huggingface")
+    sd_model_dir =
+      Keyword.get(opts, :sd_model_dir) ||
+        Application.get_env(:studio, :sd_model_dir) ||
+        Path.join(data_dir, "sd-models")
 
     scripts_dir =
       Keyword.get(opts, :scripts_dir) ||
@@ -104,6 +108,7 @@ defmodule Studio.Downloader do
     state = %{
       data_dir: data_dir,
       hf_home: hf_home,
+      sd_model_dir: sd_model_dir,
       python_bin: python_bin,
       script_path: script_path,
       sd_client_opts: Keyword.get(opts, :sd_client_opts, []),
@@ -131,7 +136,7 @@ defmodule Studio.Downloader do
 
   @impl true
   def handle_call(:config, _from, state) do
-    cfg = Map.take(state, [:data_dir, :hf_home, :python_bin, :script_path])
+    cfg = Map.take(state, [:data_dir, :hf_home, :sd_model_dir, :python_bin, :script_path])
     {:reply, cfg, state}
   end
 
@@ -167,10 +172,21 @@ defmodule Studio.Downloader do
     env =
       [
         {~c"DATA_DIR", to_charlist(state.data_dir)},
-        {~c"HF_HOME", to_charlist(state.hf_home)}
+        {~c"HF_HOME", to_charlist(state.hf_home)},
+        {~c"SD_MODEL_DIR", to_charlist(state.sd_model_dir)}
       ] ++ if(token, do: [{~c"HF_TOKEN", to_charlist(token)}], else: [])
 
-    args = [state.script_path, "--fetch", tmp_file, "--data-dir", state.data_dir, "--hf-home", state.hf_home]
+    args = [
+      state.script_path,
+      "--fetch",
+      tmp_file,
+      "--data-dir",
+      state.data_dir,
+      "--hf-home",
+      state.hf_home,
+      "--model-dir",
+      state.sd_model_dir
+    ]
 
     port =
       Port.open({:spawn_executable, state.python_bin}, [
@@ -256,7 +272,7 @@ defmodule Studio.Downloader do
   end
 
   def handle_info(:sync_recipes_on_boot, state) do
-    cfg = Map.take(state, [:data_dir, :hf_home, :python_bin, :script_path])
+    cfg = Map.take(state, [:data_dir, :hf_home, :sd_model_dir, :python_bin, :script_path])
     sd_client_opts = state.sd_client_opts
     pubsub = state.pubsub
     topic = state.topic
@@ -381,10 +397,21 @@ defmodule Studio.Downloader do
 
     env = [
       {"DATA_DIR", cfg.data_dir},
-      {"HF_HOME", cfg.hf_home}
+      {"HF_HOME", cfg.hf_home},
+      {"SD_MODEL_DIR", cfg.sd_model_dir}
     ]
 
-    args = [cfg.script_path, "--sync-recipes", tmp_file, "--data-dir", cfg.data_dir, "--hf-home", cfg.hf_home]
+    args = [
+      cfg.script_path,
+      "--sync-recipes",
+      tmp_file,
+      "--data-dir",
+      cfg.data_dir,
+      "--hf-home",
+      cfg.hf_home,
+      "--model-dir",
+      cfg.sd_model_dir
+    ]
 
     try do
       case System.cmd(cfg.python_bin, args, env: env, stderr_to_stdout: true) do

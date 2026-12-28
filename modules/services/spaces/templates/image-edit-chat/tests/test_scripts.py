@@ -300,30 +300,40 @@ class HfFetchTests(unittest.TestCase):
             self.assertTrue((sd_models / "diffusion_models" / "qwen-image-edit-2511-Q4_K_M.gguf").is_symlink())
             self.assertTrue((sd_models / "vae" / "qwen_image_vae.safetensors").is_symlink())
             self.assertTrue((sd_models / "text_encoders" / "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf").is_symlink())
-            self.assertTrue((sd_models / "loras" / "bad_name_lora_.safetensors").is_symlink())
+            lora_entry = sd_models / "loras" / "bad_name_lora_.safetensors"
+            self.assertTrue(lora_entry.is_file())
+            self.assertFalse(lora_entry.is_symlink())
+            self.assertTrue(os.path.samefile(lora_entry, lora_snap.resolve()))
 
             recipe_files = list((sd_models / "recipes").glob("*.json"))
             self.assertEqual(len(recipe_files), 1)
             recipe = json.loads(recipe_files[0].read_text(encoding="utf-8"))
             self.assertEqual(recipe["schema_version"], 1)
+            self.assertEqual(recipe["id"], "qwen-image-edit-2511-q4-k-m-multimodal-edit")
             self.assertEqual(recipe["features"], ["ref_images"])
-            self.assertEqual(recipe["model_args"], "qwen_image_zero_cond_t=true")
+            self.assertEqual(recipe["context"], {"model_args": "qwen_image_zero_cond_t=true"})
             self.assertEqual(
-                recipe["diffusion_model"],
-                "diffusion_models/qwen-image-edit-2511-Q4_K_M.gguf",
+                recipe["slots"],
+                [
+                    {"id": "diffusion_model", "required": True},
+                    {"id": "vae", "required": True},
+                    {"id": "llm", "required": True},
+                ],
             )
             self.assertEqual(
-                recipe["llm"],
-                "text_encoders/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+                recipe["models"],
+                {
+                    "diffusion_model": "diffusion_models/qwen-image-edit-2511-Q4_K_M.gguf",
+                    "vae": "vae/qwen_image_vae.safetensors",
+                    "llm": "text_encoders/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+                },
             )
             self.assertEqual(
-                recipe["vae"],
-                "vae/qwen_image_vae.safetensors",
+                recipe["defaults"],
+                {"steps": 20, "cfg_scale": 2.5, "sampling_method": "euler"},
             )
-            self.assertEqual(
-                recipe["sample_params"],
-                {"sample_method": "euler", "sample_steps": 20, "cfg_scale": 2.5},
-            )
+            for forbidden in ("diffusion_model", "vae", "llm", "clip_l", "t5xxl", "required_slots", "sample_params", "model_args"):
+                self.assertNotIn(forbidden, recipe)
 
     def test_non_qwen_recipe_omits_model_args_and_token_never_leaks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -400,9 +410,10 @@ class HfFetchTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertNotIn(fake_tok, json.dumps(events))
             recipe_event = next(ev for ev in events if ev["event"] == "recipe")
-            self.assertNotIn("model_args", recipe_event["recipe"])
-            self.assertIn("clip_l", recipe_event["recipe"])
-            self.assertIn("t5xxl", recipe_event["recipe"])
+            self.assertNotIn("context", recipe_event["recipe"])
+            self.assertNotIn("features", recipe_event["recipe"])
+            self.assertIn("clip_l", recipe_event["recipe"]["models"])
+            self.assertIn("t5xxl", recipe_event["recipe"]["models"])
 
             # Error path must also redact HF_TOKEN
             with mock.patch.object(

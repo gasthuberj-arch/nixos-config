@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export HF_HOME="${HF_HOME:-/cache/huggingface}"
+export SD_MODEL_DIR="${SD_MODEL_DIR:-/cache/huggingface}"
+
 mkdir -p \
   /data/threads \
   /data/uploads \
   /data/outputs \
-  /data/sd-models/diffusion_models \
-  /data/sd-models/text_encoders \
-  /data/sd-models/vae \
-  /data/sd-models/loras \
-  /data/sd-models/recipes
+  "${SD_MODEL_DIR}/diffusion_models" \
+  "${SD_MODEL_DIR}/text_encoders" \
+  "${SD_MODEL_DIR}/vae" \
+  "${SD_MODEL_DIR}/loras" \
+  "${SD_MODEL_DIR}/recipes"
 
 SECRET_FILE="/data/.secret_key_base"
 if [ ! -s "$SECRET_FILE" ]; then
@@ -28,7 +31,6 @@ export PORT=4000
 export DATA_DIR=/data
 export SCRIPTS_DIR=/app/scripts
 export SD_SERVER_BIN=/usr/local/bin/sd-server
-export SD_MODEL_DIR=/data/sd-models
 export SD_SERVER_PORT=8368
 export ERL_FLAGS="+S 4:4 +A 8"
 

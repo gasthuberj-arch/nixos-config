@@ -26,6 +26,7 @@ export SECRET_KEY_BASE
 export PHX_SERVER=true
 export PORT=4000
 export DATA_DIR=/data
+export SCRIPTS_DIR=/app/scripts
 export SD_SERVER_BIN=/usr/local/bin/sd-server
 export SD_MODEL_DIR=/data/sd-models
 export SD_SERVER_PORT=8368

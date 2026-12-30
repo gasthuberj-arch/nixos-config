@@ -39,3 +39,7 @@ pkgs/edge-anonymizer/target/
 
 # Exported ONNX model weights
 models/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

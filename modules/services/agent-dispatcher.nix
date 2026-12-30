@@ -9,7 +9,8 @@
 #   agent-dispatcher/mint-github-app-token.sh  1-hour single-repo GitHub tokens
 #   agent-dispatcher/orb.sh                    `orb`: spawn/pause/delete/attach
 #   agent-dispatcher/agent-dispatch-once.sh    one issue -> batch orb -> PR
-#   agent-dispatcher/agent-dispatch-poll.sh    timer: find labelled issues
+#   agent-dispatcher/agent-dispatch-poll.sh    timer: parallel, blocker-aware poller
+#   agent-dispatcher/dispatch_helpers.py       spec rendering, blockers, slots
 #
 # With only `enable = true` you get the isolated network and `sudo orb`
 # (no GitHub secrets needed; orbs then have no GitHub token). Set the GitHub
@@ -278,22 +279,28 @@
     text = builtins.readFile ./agent-dispatcher/orb.sh;
   };
 
+  dispatchHelpers = ./agent-dispatcher/dispatch_helpers.py;
+
   dispatchOnce = pkgs.writeShellApplication {
     name = "agent-dispatch-once";
-    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh jq coreutils]);
+    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh jq coreutils python3]);
     runtimeEnv = {
       RUN_DIR = runDir;
       TRIGGER_LABEL = cfg.triggerLabel;
+      DISPATCH_HELPERS = dispatchHelpers;
     };
     text = builtins.readFile ./agent-dispatcher/agent-dispatch-once.sh;
   };
 
   dispatchPoll = pkgs.writeShellApplication {
     name = "agent-dispatch-poll";
-    runtimeInputs = [mintToken dispatchOnce pkgs.gh];
+    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh jq coreutils python3 systemd]);
     runtimeEnv = {
       REPOSITORIES = lib.concatStringsSep " " cfg.repositories;
       TRIGGER_LABEL = cfg.triggerLabel;
+      ORB_SLOTS_JSON = slotsJson;
+      DISPATCH_HELPERS = dispatchHelpers;
+      DISPATCH_ONCE_BIN = lib.getExe dispatchOnce;
     };
     text = builtins.readFile ./agent-dispatcher/agent-dispatch-poll.sh;
   };
@@ -312,7 +319,7 @@ in {
     };
     triggerLabel = lib.mkOption {
       type = lib.types.str;
-      default = "agent-ready";
+      default = "ready-for-agent";
     };
     repositories = lib.mkOption {
       type = lib.types.listOf lib.types.str;

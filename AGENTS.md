@@ -29,3 +29,17 @@
 ## Secrets
 
 - Encrypt tracked secrets with `sops-nix` and initialize host secrets with `scripts/setup-secrets.sh`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub (`gasthuberj-arch/nixos-config`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`); `ready-for-agent` triggers homelab orb dispatch. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` + `docs/adr/`). See `docs/agents/domain.md`.

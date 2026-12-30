@@ -65,15 +65,11 @@ if [[ -f flake.nix ]] && nix eval --raw ".#devShells.x86_64-linux.default.drvPat
   wrap=(nix develop --command)
 fi
 
-prompt="You are running non-interactively inside a disposable sandbox VM.
-Implement GitHub issue #$issue of $repo. The full specification is in $SPEC_FILE.
-Read AGENTS.md in the repository root first if it exists and follow it.
-Before writing code, check whether the specification is unambiguous and feasible.
-If key requirements, design decisions, or acceptance criteria are missing, do not guess or commit code: write a concise Markdown list of the exact blocking questions or gaps to .agent-clarification.md in the repository root and exit.
-Otherwise, implement the specification, run the repository's checks
-(nix flake check, pre-commit, or the project's test suite) and fix failures.
-Finally stage and commit your changes with a descriptive message ending in 'Fixes #$issue'.
-Do not push; do not open a pull request."
+prompt="You are running non-interactively inside a batch agent orb microVM (mode: batch).
+Implement GitHub issue #$issue of $repo from the specification in $SPEC_FILE (inlined below if supported).
+Read and follow the orb-implementer skill first (~/.gemini/config/skills/orb-implementer/SKILL.md).
+If blocked by missing requirements, design ambiguity, or host-only steps, write exact blocking questions to .agent-clarification.md in the repo root and exit without committing.
+Otherwise implement, pass the repository's checks, and commit with a message ending in 'Fixes #$issue'. Do not push; do not open a pull request."
 
 # --- Swappable agent adapter
 export SPEC_FILE

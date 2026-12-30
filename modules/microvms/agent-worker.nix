@@ -30,6 +30,7 @@
   uid = 2000;
 
   antigravity = pkgs.callPackage ../../pkgs/antigravity.nix {};
+  orbImplementerSkill = ../../.agents/skills/orb-implementer;
 
   agyManagedSettings = pkgs.writeText "agy-managed-settings.json" (builtins.toJSON {
     model = cfg.agyModel;
@@ -444,6 +445,10 @@ in {
         if [ -d ${jobMount}/agy ]; then
           cp -rT ${jobMount}/agy ${home}/.gemini
         fi
+        rm -rf "${home}/.gemini/config/skills/orb-implementer"
+        mkdir -p "${home}/.gemini/config/skills/orb-implementer"
+        cp -rT ${orbImplementerSkill} "${home}/.gemini/config/skills/orb-implementer"
+        chmod -R u+rwX "${home}/.gemini/config/skills/orb-implementer"
         settings="${home}/.gemini/antigravity-cli/settings.json"
         mkdir -p "$(dirname "$settings")"
         [ -s "$settings" ] || echo '{}' >"$settings"

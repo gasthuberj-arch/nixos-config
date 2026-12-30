@@ -29,7 +29,7 @@ usage: orb spawn OWNER/REPO [--name ID] [--branch B]   default id = repo name
        orb spawn ID                      resume a paused orb (running: no-op)
        orb pause ID                      guest poweroff, keep the workspace
        orb delete ID                     stop, destroy the dataset, forget it
-       orb list
+       orb list [--json]
        orb attach ID [ssh args, e.g. -L 8080:localhost:8080]
        orb wait ID                       block until stopped, print result JSON
        orb refresh-tokens                re-mint GitHub tokens of running orbs
@@ -543,6 +543,10 @@ cmd_delete() {
 
 cmd_list() {
   reconcile
+  if [[ "${1:-}" == "--json" ]]; then
+    jq -s '.' "$STATE"/*.json /dev/null
+    return 0
+  fi
   {
     echo "ID REPO BRANCH STATE SLOT CREATED PAUSED_AT MODE"
     jq -r '[.id, .repo, .branch // "-", .state, .slot // "-", .created,
@@ -723,7 +727,7 @@ case "$cmd" in
 spawn) cmd_spawn "$@" ;;
 pause) cmd_pause "$@" ;;
 delete) cmd_delete "$@" ;;
-list | ls) cmd_list ;;
+list | ls) cmd_list "$@" ;;
 attach) cmd_attach "$@" ;;
 wait) cmd_wait "$@" ;;
 refresh-tokens) cmd_refresh_tokens ;;

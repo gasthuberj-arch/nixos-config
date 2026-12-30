@@ -11,7 +11,7 @@
 # Exit 75 = no free orb slot; nothing was changed, retry later.
 # For an interactive VM use `orb spawn OWNER/REPO` + `orb attach ID`.
 #
-# Environment (set by the NixOS module): RUN_DIR, TRIGGER_LABEL
+# Environment (set by the NixOS module): RUN_DIR, TRIGGER_LABEL, DISPATCH_HELPERS
 
 usage() {
   echo "usage: agent-dispatch-once --repo OWNER/REPO --issue N [--dry-run]"
@@ -37,12 +37,26 @@ if [[ -z "$repo" || -z "$issue" ]]; then
   exit 64
 fi
 
-# --- 1. Credentials + issue
+# --- 1. Credentials + issue + comments
 GH_TOKEN=$(mint-github-app-token "$repo")
 export GH_TOKEN
 
-issue_json=$(gh api "repos/$repo/issues/$issue")
-title=$(jq -r '.title' <<<"$issue_json")
+install -d -m 0755 "$RUN_DIR"
+work_dir=$(mktemp -d "$RUN_DIR/dispatch.XXXXXX")
+chmod 0700 "$work_dir"
+spec="$work_dir/spec.md"
+issue_file="$work_dir/issue.json"
+comments_file="$work_dir/comments.json"
+id=""
+cleanup() {
+  rm -rf "$work_dir"
+  if [[ -n "$id" ]]; then orb delete "$id" >/dev/null || true; fi
+}
+trap cleanup EXIT
+
+gh api "repos/$repo/issues/$issue" >"$issue_file"
+gh api --paginate "repos/$repo/issues/$issue/comments" | jq -s 'add // []' >"$comments_file"
+title=$(jq -r '.title' "$issue_file")
 echo "agent-dispatch-once: $repo#$issue \"$title\" (dry_run=$dry_run)"
 
 relabel() {
@@ -51,16 +65,21 @@ relabel() {
   gh issue edit "$issue" --repo "$repo" --remove-label "$1" --add-label "$2" >/dev/null
 }
 
-# --- 2. Spawn (the spec only lives in RAM until orb copies it into the job share)
-install -d -m 0700 "$RUN_DIR"
-spec=$(mktemp "$RUN_DIR/spec.XXXXXX")
-id=""
-cleanup() {
-  rm -f "$spec"
-  if [[ -n "$id" ]]; then orb delete "$id" >/dev/null || true; fi
+start_relabel() {
+  [[ "$dry_run" == true ]] && return 0
+  local edit_args=(--add-label agent-in-progress) lbl stale_labels=()
+  gh label create agent-in-progress --repo "$repo" --force --color ededed >/dev/null
+  mapfile -t stale_labels < <(python3 "$DISPATCH_HELPERS" stale-labels --trigger-label "$TRIGGER_LABEL" <"$issue_file")
+  for lbl in "${stale_labels[@]}"; do
+    if [[ -n "$lbl" ]]; then
+      edit_args+=(--remove-label "$lbl")
+    fi
+  done
+  gh issue edit "$issue" --repo "$repo" "${edit_args[@]}" >/dev/null
 }
-trap cleanup EXIT
-jq -r '"# \(.title)\n\n\(.body // "")"' <<<"$issue_json" >"$spec"
+
+# --- 2. Spawn (the spec only lives in RAM until orb copies it into the job share)
+python3 "$DISPATCH_HELPERS" render-spec --issue-file "$issue_file" --comments-file "$comments_file" >"$spec"
 
 spawn_args=(--spec "$spec" --issue "$issue" --title "$title")
 [[ "$dry_run" == true ]] && spawn_args+=(--dry-run)
@@ -78,7 +97,7 @@ elif ((rc != 0)); then
   exit 1
 fi
 
-relabel "$TRIGGER_LABEL" agent-in-progress
+start_relabel
 
 # --- 3. Wait (the VM console lands in `journalctl -u orb-$id`)
 # A failed wait must still end in agent-failed, not a stuck agent-in-progress.

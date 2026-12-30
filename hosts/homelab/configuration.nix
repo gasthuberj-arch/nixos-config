@@ -139,7 +139,7 @@
     # tokens stay off until the GitHub App secrets exist in sops.
     agentDispatcher = {
       enable = true;
-      # repositories = ["gasthuberj-arch/nixos-config"];
+      repositories = ["gasthuberj-arch/nixos-config"];
       githubAppId = "5944341";
       githubAppInstallationId = "186299969";
       githubPrivateKeyFile = config.sops.secrets."agent_dispatcher/github_app_private_key".path;
@@ -147,7 +147,10 @@
       # llmApiKeyFile = config.sops.secrets."agent_dispatcher/llm_api_key".path;
       # worker.agentPackages = [pkgs.claude-code];
     };
-    orbs.agyRepos = ["gasthuberj-arch/*"];
+    orbs = {
+      maxConcurrent = 2;
+      agyRepos = ["gasthuberj-arch/*"];
+    };
 
     # Caddy reverse proxy engine
     caddy = {

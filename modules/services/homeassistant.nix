@@ -45,6 +45,37 @@ in {
       };
     };
 
+    shellyPlugs = mkOption {
+      type = types.attrsOf (types.submodule ({name, ...}: {
+        options = {
+          host = mkOption {
+            type = types.str;
+            description = "IP address or hostname of the Shelly Gen2+ smart plug";
+          };
+
+          displayName = mkOption {
+            type = types.str;
+            default = name;
+            description = "Friendly prefix for Home Assistant sensor names";
+          };
+
+          scanInterval = mkOption {
+            type = types.ints.positive;
+            default = 30;
+            description = "Polling interval in seconds for Shelly RPC status";
+          };
+
+          switchId = mkOption {
+            type = types.ints.unsigned;
+            default = 0;
+            description = "Shelly switch channel ID (typically 0 for single plugs)";
+          };
+        };
+      }));
+      default = {};
+      description = "Read-only declarative Shelly Gen2+ power monitoring plugs polled via Home Assistant REST integration";
+    };
+
     hardening = mkHardeningOptions {
       service = "Home Assistant";
       defaultAllowJit = true;
@@ -56,25 +87,27 @@ in {
       enable = true;
       package = pkgs-unstable.home-assistant;
 
-      extraComponents = [
-        # Core integrations
-        "default_config"
-        "met"
-        "esphome"
-        "mqtt"
+      extraComponents =
+        [
+          # Core integrations
+          "default_config"
+          "met"
+          "esphome"
+          "mqtt"
 
-        # Common device integrations
-        "homekit"
-        "homekit_controller"
-        "hue"
-        "cast"
-        "spotify"
-        "plex"
+          # Common device integrations
+          "homekit"
+          "homekit_controller"
+          "hue"
+          "cast"
+          "spotify"
+          "plex"
 
-        # System monitoring
-        "systemmonitor"
-        "cpuspeed"
-      ];
+          # System monitoring
+          "systemmonitor"
+          "cpuspeed"
+        ]
+        ++ optional (cfg.shellyPlugs != {}) "rest";
 
       config = {
         default_config = {};
@@ -88,6 +121,55 @@ in {
 
         frontend = {};
         config = {};
+
+        rest = mkIf (cfg.shellyPlugs != {}) (mapAttrsToList (name: plug: {
+            resource = "http://${plug.host}/rpc/Switch.GetStatus?id=${toString plug.switchId}";
+            scan_interval = plug.scanInterval;
+            timeout = 10;
+            sensor = [
+              {
+                name = "${plug.displayName} Power";
+                unique_id = "shelly_${name}_power";
+                value_template = "{{ value_json.apower }}";
+                unit_of_measurement = "W";
+                device_class = "power";
+                state_class = "measurement";
+              }
+              {
+                name = "${plug.displayName} Energy";
+                unique_id = "shelly_${name}_energy";
+                value_template = "{{ value_json.aenergy.total }}";
+                unit_of_measurement = "Wh";
+                device_class = "energy";
+                state_class = "total_increasing";
+              }
+              {
+                name = "${plug.displayName} Voltage";
+                unique_id = "shelly_${name}_voltage";
+                value_template = "{{ value_json.voltage }}";
+                unit_of_measurement = "V";
+                device_class = "voltage";
+                state_class = "measurement";
+              }
+              {
+                name = "${plug.displayName} Current";
+                unique_id = "shelly_${name}_current";
+                value_template = "{{ value_json.current }}";
+                unit_of_measurement = "A";
+                device_class = "current";
+                state_class = "measurement";
+              }
+              {
+                name = "${plug.displayName} Plug Temperature";
+                unique_id = "shelly_${name}_temperature";
+                value_template = "{{ value_json.temperature.tC }}";
+                unit_of_measurement = "°C";
+                device_class = "temperature";
+                state_class = "measurement";
+              }
+            ];
+          })
+          cfg.shellyPlugs);
       };
     };
 

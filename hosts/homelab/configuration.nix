@@ -284,6 +284,10 @@
     homeassistant = {
       enable = true;
       port = 8123;
+      shellyPlugs.homelab = {
+        host = "192.168.178.75";
+        displayName = "Homelab";
+      };
     };
 
     # Grafana monitoring stack

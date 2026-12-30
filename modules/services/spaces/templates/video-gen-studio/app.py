@@ -458,27 +458,37 @@ def _stream_subprocess(
     reader.start()
 
     deadline = time.monotonic() + timeout
-    while not done.wait(0.5):
-        if time.monotonic() > deadline:
+    try:
+        while not done.wait(0.5):
+            if time.monotonic() > deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                done.wait(1.0)
+                with lock:
+                    log_lines[base_len:] = list(tail)
+                raise TimeoutError(f"Command timed out after {timeout}s: {cmd[0]}")
+            with lock:
+                log_lines[base_len:] = list(tail)
+            yield "\n".join(log_lines)
+
+        rc = proc.wait(timeout=10)
+        with lock:
+            log_lines[base_len:] = list(tail)
+        yield "\n".join(log_lines)
+        return rc
+    finally:
+        if proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3)
-            done.wait(1.0)
-            with lock:
-                log_lines[base_len:] = list(tail)
-            raise TimeoutError(f"Command timed out after {timeout}s: {cmd[0]}")
-        with lock:
-            log_lines[base_len:] = list(tail)
-        yield "\n".join(log_lines)
-
-    rc = proc.wait(timeout=10)
-    with lock:
-        log_lines[base_len:] = list(tail)
-    yield "\n".join(log_lines)
-    return rc
+        done.wait(1.0)
 
 
 def fetch_component_iter(
@@ -733,6 +743,8 @@ def run_video_gen(
                         yield None, next(sub_gen)
                 except StopIteration as stop:
                     rc = stop.value
+                finally:
+                    sub_gen.close()
                 elapsed = time.perf_counter() - t0
                 log_lines.append(f"[spaces] exit={rc} elapsed={elapsed:.1f}s")
 
@@ -749,6 +761,8 @@ def run_video_gen(
                         yield None, next(ff_gen)
                 except StopIteration:
                     pass
+                finally:
+                    ff_gen.close()
 
                 meta = {
                     "task": task,
@@ -954,6 +968,104 @@ def refresh_local_choices() -> tuple[Any, Any, str]:
     return gr.update(choices=choices), gr.update(choices=choices), summary
 
 
+UPLOAD_BUFFER_HEAD = r"""<script>
+(function() {
+  if (window.__spacesUploadBufferInstalled) return;
+  window.__spacesUploadBufferInstalled = true;
+
+  var MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+  var RETRY_DELAYS_MS = [0, 150, 400, 800];
+  var EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".heic": "image/heic",
+    ".heif": "image/heif"
+  };
+
+  function guessMime(name) {
+    if (!name) return "";
+    var dot = name.lastIndexOf(".");
+    if (dot === -1) return "";
+    return EXT_MIME[name.slice(dot).toLowerCase()] || "";
+  }
+
+  function readOnce(file) {
+    if (typeof file.arrayBuffer === "function") {
+      return file.arrayBuffer();
+    }
+    return new Promise(function(resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function() { resolve(reader.result); };
+      reader.onerror = function() { reject(reader.error || new Error("FileReader failed")); };
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
+  function readFileWithRetry(file) {
+    var idx = 0;
+    function attempt() {
+      var delay = RETRY_DELAYS_MS[idx];
+      idx += 1;
+      return new Promise(function(resolve) {
+        if (delay > 0) setTimeout(resolve, delay);
+        else resolve();
+      }).then(function() {
+        return readOnce(file);
+      }).catch(function(err) {
+        if (idx < RETRY_DELAYS_MS.length) return attempt();
+        throw err;
+      });
+    }
+    return attempt();
+  }
+
+  // Gradio 5.50.0 unmounts <input type="file"> on upload start (before fetch reads it),
+  // which causes NotReadableError / Failed to fetch on Android content:// URIs.
+  // Detach selected files into RAM in the capture phase before Gradio handles the event.
+  document.addEventListener("change", function(e) {
+    var input = e.target;
+    if (!input || input.tagName !== "INPUT" || String(input.type).toLowerCase() !== "file") return;
+    if (input.dataset && input.dataset.spacesBuffered === "1") {
+      delete input.dataset.spacesBuffered;
+      return;
+    }
+    if (!input.files || !input.files.length || typeof DataTransfer === "undefined") return;
+
+    var origFiles = Array.from(input.files);
+    e.stopImmediatePropagation();
+
+    Promise.all(origFiles.map(function(f) {
+      if (f.size > MAX_BUFFER_BYTES) return f;
+      return readFileWithRetry(f).then(function(buf) {
+        return new File([buf], f.name || "upload.png", {
+          type: f.type || guessMime(f.name),
+          lastModified: f.lastModified || Date.now()
+        });
+      }).catch(function() {
+        return f;
+      });
+    })).then(function(buffered) {
+      try {
+        var dt = new DataTransfer();
+        buffered.forEach(function(f) { dt.items.add(f); });
+        input.files = dt.files;
+      } catch (err) {
+        // Leave input.files as-is if the browser rejects reassignment.
+      }
+      if (!input.dataset) input.dataset = {};
+      input.dataset.spacesBuffered = "1";
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }, true);
+})();
+</script>"""
+
+
 def build_ui() -> gr.Blocks:
     ensure_dirs()
     all_presets = load_all_presets()
@@ -961,7 +1073,7 @@ def build_ui() -> gr.Blocks:
     default_preset = preset_names[0]
     local_choices = ["(none)"] + scan_local_models()
 
-    with gr.Blocks(title="Video Gen Studio (Vulkan)") as demo:
+    with gr.Blocks(title="Video Gen Studio (Vulkan)", head=UPLOAD_BUFFER_HEAD) as demo:
         gr.Markdown(
             "# Open-Weight Video Gen Studio (I2V & T2V)\n"
             "Wan2.2 / Wan2.1 / custom GGUF video models via `stable-diffusion.cpp` Vulkan + `ffmpeg` H.264 MP4 output. "

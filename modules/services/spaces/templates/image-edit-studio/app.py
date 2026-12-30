@@ -53,6 +53,9 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
         "llm_file": "",
         "llm_vision_repo": "",
         "llm_vision_file": "",
+        "lora_repo": "",
+        "lora_file": "",
+        "lora_scale": 1.0,
         "cfg_scale": 1.0,
         "guidance": 2.5,
         "steps": 20,
@@ -74,11 +77,86 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
         "llm_file": "Q4_K_M",
         "llm_vision_repo": "",
         "llm_vision_file": "",
+        "lora_repo": "",
+        "lora_file": "",
+        "lora_scale": 1.0,
         "cfg_scale": 2.5,
         "guidance": 0.0,
         "steps": 20,
         "sampler": "euler",
         "extra_model_args": "qwen_image_zero_cond_t=true",
+    },
+    "Qwen-Image-Edit-2511 + MCNL NSFW LoRA (Q4_K_M, Multimodal Edit)": {
+        "mode": "edit",
+        "kind": "diffusion_model",
+        "model_repo": "unsloth/Qwen-Image-Edit-2511-GGUF",
+        "model_file": "Q4_K_M",
+        "vae_repo": "Comfy-Org/Qwen-Image_ComfyUI",
+        "vae_file": "split_files/vae/qwen_image_vae.safetensors",
+        "clip_l_repo": "",
+        "clip_l_file": "",
+        "t5xxl_repo": "",
+        "t5xxl_file": "",
+        "llm_repo": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+        "llm_file": "Q4_K_M",
+        "llm_vision_repo": "",
+        "llm_vision_file": "",
+        "lora_repo": "ScottzillaSystems/qwen-image-edit-plus-nsfw-lora",
+        "lora_file": "qwen-image-edit-plus-nsfw-lora.safetensors",
+        "lora_scale": 1.0,
+        "cfg_scale": 2.5,
+        "guidance": 0.0,
+        "steps": 20,
+        "sampler": "euler",
+        "extra_model_args": "qwen_image_zero_cond_t=true",
+    },
+    "Ideogram 4.6 dev + 3-Step Distill LoRA (Q4_K_M, Fast Edit & T2I)": {
+        "mode": "both",
+        "kind": "diffusion_model",
+        "model_repo": "leejet/Ideogram-4.6-dev-GGUF",
+        "model_file": "ideogram_4.6-Q4_K_M.gguf",
+        "vae_repo": "Comfy-Org/flux2-dev",
+        "vae_file": "split_files/vae/flux2-vae.safetensors",
+        "clip_l_repo": "",
+        "clip_l_file": "",
+        "t5xxl_repo": "",
+        "t5xxl_file": "",
+        "llm_repo": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+        "llm_file": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+        "llm_vision_repo": "",
+        "llm_vision_file": "",
+        "lora_repo": "lvladikov/Ideogram-4.6-dev-Distill-3steps-eDMD-LADD-LoRA",
+        "lora_file": "ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors",
+        "lora_scale": 1.0,
+        "cfg_scale": 1.0,
+        "guidance": 0.0,
+        "steps": 3,
+        "sampler": "euler",
+        "extra_model_args": "",
+    },
+    "Ideogram 4.6 dev (Q4_K_M, 12-Step Edit & T2I)": {
+        "mode": "both",
+        "kind": "diffusion_model",
+        "model_repo": "leejet/Ideogram-4.6-dev-GGUF",
+        "model_file": "ideogram_4.6-Q4_K_M.gguf",
+        "vae_repo": "Comfy-Org/flux2-dev",
+        "vae_file": "split_files/vae/flux2-vae.safetensors",
+        "clip_l_repo": "",
+        "clip_l_file": "",
+        "t5xxl_repo": "",
+        "t5xxl_file": "",
+        "llm_repo": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+        "llm_file": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+        "llm_vision_repo": "",
+        "llm_vision_file": "",
+        "lora_repo": "",
+        "lora_file": "",
+        "lora_scale": 1.0,
+        "cfg_scale": 1.0,
+        "guidance": 0.0,
+        "steps": 12,
+        "sampler": "euler",
+        "extra_model_args": "",
     },
     "Chroma Unlocked (Q4_K_M, Uncensored T2I)": {
         "mode": "t2i",
@@ -95,6 +173,9 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
         "llm_file": "",
         "llm_vision_repo": "",
         "llm_vision_file": "",
+        "lora_repo": "",
+        "lora_file": "",
+        "lora_scale": 1.0,
         "cfg_scale": 4.0,
         "guidance": 0.0,
         "steps": 24,
@@ -116,6 +197,9 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
         "llm_file": "",
         "llm_vision_repo": "",
         "llm_vision_file": "",
+        "lora_repo": "",
+        "lora_file": "",
+        "lora_scale": 1.0,
         "cfg_scale": 1.0,
         "guidance": 0.0,
         "steps": 4,
@@ -137,6 +221,9 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
         "llm_file": "",
         "llm_vision_repo": "",
         "llm_vision_file": "",
+        "lora_repo": "",
+        "lora_file": "",
+        "lora_scale": 1.0,
         "cfg_scale": 5.5,
         "guidance": 0.0,
         "steps": 24,
@@ -181,6 +268,8 @@ TRACKED_FLAGS = [
     "--guidance",
     "--flow-shift",
     "--max-vram",
+    "--lora-model-dir",
+    "--lora-apply-mode",
 ]
 SUPPORTED_FLAGS = {flag for flag in TRACKED_FLAGS if flag in SD_HELP_TEXT}
 
@@ -498,27 +587,37 @@ def _stream_subprocess(
     reader.start()
 
     deadline = time.monotonic() + timeout
-    while not done.wait(0.5):
-        if time.monotonic() > deadline:
+    try:
+        while not done.wait(0.5):
+            if time.monotonic() > deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                done.wait(1.0)
+                with lock:
+                    log_lines[base_len:] = list(tail)
+                raise TimeoutError(f"Command timed out after {timeout}s: {cmd[0]}")
+            with lock:
+                log_lines[base_len:] = list(tail)
+            yield "\n".join(log_lines)
+
+        rc = proc.wait(timeout=10)
+        with lock:
+            log_lines[base_len:] = list(tail)
+        yield "\n".join(log_lines)
+        return rc
+    finally:
+        if proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3)
-            done.wait(1.0)
-            with lock:
-                log_lines[base_len:] = list(tail)
-            raise TimeoutError(f"Command timed out after {timeout}s: {cmd[0]}")
-        with lock:
-            log_lines[base_len:] = list(tail)
-        yield "\n".join(log_lines)
-
-    rc = proc.wait(timeout=10)
-    with lock:
-        log_lines[base_len:] = list(tail)
-    yield "\n".join(log_lines)
-    return rc
+        done.wait(1.0)
 
 
 def fetch_component_iter(
@@ -638,8 +737,17 @@ def run_sd_cli(
                     ]
                     if preset.get(repo_k, "").strip() or preset.get(file_k, "").strip()
                 ]
-                total_steps = (0 if (local_ckpt and local_ckpt != "(none)") else 1) + len(extra_components)
+                lora_repo = str(preset.get("lora_repo", "")).strip()
+                lora_file = str(preset.get("lora_file", "")).strip()
+                lora_scale = float(preset.get("lora_scale", 1.0))
+                has_lora = bool((lora_repo or lora_file) and lora_scale != 0.0)
+                total_steps = (
+                    (0 if (local_ckpt and local_ckpt != "(none)") else 1)
+                    + len(extra_components)
+                    + (1 if has_lora else 0)
+                )
                 step_num = 0
+                effective_prompt = prompt.strip()
 
                 # Handle local checkpoint override or preset components
                 if local_ckpt and local_ckpt != "(none)":
@@ -697,6 +805,45 @@ def run_sd_cli(
                     if comp_path:
                         cmd.extend([arg, comp_path])
 
+                if has_lora:
+                    if "--lora-model-dir" not in SUPPORTED_FLAGS:
+                        log_lines.append(
+                            "[error] sd-cli binary does not report --lora-model-dir support; "
+                            "cannot apply preset LoRA."
+                        )
+                        yield None, "\n".join(log_lines)
+                        return
+                    step_num += 1
+                    dl_gen = fetch_component_iter(
+                        lora_repo,
+                        lora_file,
+                        token,
+                        log_lines,
+                        f"lora ({step_num}/{total_steps})",
+                    )
+                    lora_path: str | None = None
+                    try:
+                        while True:
+                            yield None, next(dl_gen)
+                    except StopIteration as stop:
+                        lora_path = stop.value
+                    if lora_path:
+                        lora_dir = tmp / "loras"
+                        lora_dir.mkdir(parents=True, exist_ok=True)
+                        safe_name = re.sub(r"[:<>]+", "_", Path(lora_path).name)
+                        staged_lora = lora_dir / safe_name
+                        staged_lora.symlink_to(Path(os.path.abspath(lora_path)))
+                        cmd.extend(["--lora-model-dir", str(lora_dir)])
+                        lora_stem = staged_lora.stem
+                        if not re.search(
+                            rf"<lora:{re.escape(lora_stem)}:",
+                            effective_prompt,
+                            flags=re.IGNORECASE,
+                        ):
+                            effective_prompt = (
+                                f"{effective_prompt} <lora:{lora_stem}:{lora_scale:.2f}>"
+                            )
+
                 if ref_image is not None:
                     ref_path = tmp / "ref.png"
                     ref_image.convert("RGB").save(ref_path)
@@ -717,7 +864,7 @@ def run_sd_cli(
                 cmd.extend(
                     [
                         "-p",
-                        prompt.strip(),
+                        effective_prompt,
                         "-W",
                         str(width),
                         "-H",
@@ -759,6 +906,8 @@ def run_sd_cli(
                         yield None, next(sub_gen)
                 except StopIteration as stop:
                     rc = stop.value
+                finally:
+                    sub_gen.close()
                 elapsed = time.perf_counter() - t0
                 log_lines.append(f"[spaces] exit={rc} elapsed={elapsed:.1f}s")
 
@@ -766,23 +915,29 @@ def run_sd_cli(
                     yield None, "\n".join(log_lines)
                     return
 
-                saved = save_output_with_meta(
-                    out_tmp,
-                    {
-                        "task": task,
-                        "preset": preset_name,
-                        "prompt": prompt.strip(),
-                        "negative_prompt": negative_prompt.strip(),
-                        "width": width,
-                        "height": height,
-                        "steps": int(steps),
-                        "cfg_scale": float(cfg_scale),
-                        "guidance": float(guidance),
-                        "strength": float(strength),
-                        "seed": actual_seed,
-                        "elapsed_sec": round(elapsed, 2),
-                    },
-                )
+                meta: dict[str, Any] = {
+                    "task": task,
+                    "preset": preset_name,
+                    "prompt": prompt.strip(),
+                    "negative_prompt": negative_prompt.strip(),
+                    "width": width,
+                    "height": height,
+                    "steps": int(steps),
+                    "cfg_scale": float(cfg_scale),
+                    "guidance": float(guidance),
+                    "strength": float(strength),
+                    "seed": actual_seed,
+                    "elapsed_sec": round(elapsed, 2),
+                }
+                if has_lora:
+                    meta.update(
+                        {
+                            "lora_repo": lora_repo,
+                            "lora_file": lora_file,
+                            "lora_scale": lora_scale,
+                        }
+                    )
+                saved = save_output_with_meta(out_tmp, meta)
                 log_lines.append(f"[saved] {saved}")
                 yield str(saved), "\n".join(log_lines)
             except Exception as exc:
@@ -963,6 +1118,9 @@ def save_custom_preset(
     cfg_scale: float,
     guidance: float,
     extra_model_args: str,
+    lora_repo: str = "",
+    lora_file: str = "",
+    lora_scale: float = 1.0,
 ) -> tuple[Any, Any, Any, str]:
     clean = name.strip()
     if not clean:
@@ -991,6 +1149,9 @@ def save_custom_preset(
         "llm_file": llm_file.strip(),
         "llm_vision_repo": "",
         "llm_vision_file": "",
+        "lora_repo": lora_repo.strip(),
+        "lora_file": lora_file.strip(),
+        "lora_scale": float(lora_scale),
         "sampler": sampler.strip() or "euler",
         "steps": int(steps),
         "cfg_scale": float(cfg_scale),
@@ -1055,13 +1216,111 @@ def send_image_to_editor(img_path: str | None) -> Any:
     return Image.open(img_path).convert("RGB")
 
 
+UPLOAD_BUFFER_HEAD = r"""<script>
+(function() {
+  if (window.__spacesUploadBufferInstalled) return;
+  window.__spacesUploadBufferInstalled = true;
+
+  var MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+  var RETRY_DELAYS_MS = [0, 150, 400, 800];
+  var EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".heic": "image/heic",
+    ".heif": "image/heif"
+  };
+
+  function guessMime(name) {
+    if (!name) return "";
+    var dot = name.lastIndexOf(".");
+    if (dot === -1) return "";
+    return EXT_MIME[name.slice(dot).toLowerCase()] || "";
+  }
+
+  function readOnce(file) {
+    if (typeof file.arrayBuffer === "function") {
+      return file.arrayBuffer();
+    }
+    return new Promise(function(resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function() { resolve(reader.result); };
+      reader.onerror = function() { reject(reader.error || new Error("FileReader failed")); };
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
+  function readFileWithRetry(file) {
+    var idx = 0;
+    function attempt() {
+      var delay = RETRY_DELAYS_MS[idx];
+      idx += 1;
+      return new Promise(function(resolve) {
+        if (delay > 0) setTimeout(resolve, delay);
+        else resolve();
+      }).then(function() {
+        return readOnce(file);
+      }).catch(function(err) {
+        if (idx < RETRY_DELAYS_MS.length) return attempt();
+        throw err;
+      });
+    }
+    return attempt();
+  }
+
+  // Gradio 5.50.0 unmounts <input type="file"> on upload start (before fetch reads it),
+  // which causes NotReadableError / Failed to fetch on Android content:// URIs.
+  // Detach selected files into RAM in the capture phase before Gradio handles the event.
+  document.addEventListener("change", function(e) {
+    var input = e.target;
+    if (!input || input.tagName !== "INPUT" || String(input.type).toLowerCase() !== "file") return;
+    if (input.dataset && input.dataset.spacesBuffered === "1") {
+      delete input.dataset.spacesBuffered;
+      return;
+    }
+    if (!input.files || !input.files.length || typeof DataTransfer === "undefined") return;
+
+    var origFiles = Array.from(input.files);
+    e.stopImmediatePropagation();
+
+    Promise.all(origFiles.map(function(f) {
+      if (f.size > MAX_BUFFER_BYTES) return f;
+      return readFileWithRetry(f).then(function(buf) {
+        return new File([buf], f.name || "upload.png", {
+          type: f.type || guessMime(f.name),
+          lastModified: f.lastModified || Date.now()
+        });
+      }).catch(function() {
+        return f;
+      });
+    })).then(function(buffered) {
+      try {
+        var dt = new DataTransfer();
+        buffered.forEach(function(f) { dt.items.add(f); });
+        input.files = dt.files;
+      } catch (err) {
+        // Leave input.files as-is if the browser rejects reassignment.
+      }
+      if (!input.dataset) input.dataset = {};
+      input.dataset.spacesBuffered = "1";
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }, true);
+})();
+</script>"""
+
+
 def build_ui() -> gr.Blocks:
     ensure_dirs()
     all_presets = load_all_presets()
     preset_names = list(all_presets.keys())
     local_choices = ["(none)"] + scan_local_models()
 
-    with gr.Blocks(title="Image Edit & T2I Studio (Vulkan)") as demo:
+    with gr.Blocks(title="Image Edit & T2I Studio (Vulkan)", head=UPLOAD_BUFFER_HEAD) as demo:
         gr.Markdown(
             "# Uncensored Image Edit & T2I Studio\n"
             "Zero safety checkers · `stable-diffusion.cpp` Vulkan backend tuned for RX 6700 XT (12 GB VRAM). "
@@ -1113,7 +1372,7 @@ def build_ui() -> gr.Blocks:
                             edit_seed = gr.Number(value=-1, precision=0, label="Seed (-1 random)")
                         edit_btn = gr.Button("Run Edit", variant="primary")
                     with gr.Column():
-                        edit_out = gr.Image(type="filepath", label="Edited Output")
+                        edit_out = gr.Image(type="filepath", label="Edited Output", interactive=False)
                         use_next_btn = gr.Button("Use Output as Next Input")
                         edit_log = gr.Textbox(label="sd-cli Log", lines=14)
 
@@ -1171,7 +1430,7 @@ def build_ui() -> gr.Blocks:
                             t2i_seed = gr.Number(value=-1, precision=0, label="Seed (-1 random)")
                         t2i_btn = gr.Button("Generate Image", variant="primary")
                     with gr.Column():
-                        t2i_out = gr.Image(type="filepath", label="Generated Output")
+                        t2i_out = gr.Image(type="filepath", label="Generated Output", interactive=False)
                         send_to_edit_btn = gr.Button("Send Output to Instruction Editor")
                         t2i_log = gr.Textbox(label="sd-cli Log", lines=14)
 
@@ -1196,6 +1455,10 @@ def build_ui() -> gr.Blocks:
                     p_llm_repo = gr.Textbox(label="LLM Repo (Qwen-Edit)")
                     p_llm_file = gr.Textbox(label="LLM File / Quant")
                     p_args = gr.Textbox(label="Extra --model-args")
+                with gr.Row():
+                    p_lora_repo = gr.Textbox(label="LoRA HF Repo (optional)")
+                    p_lora_file = gr.Textbox(label="LoRA File (optional)")
+                    p_lora_scale = gr.Number(value=1.0, label="LoRA Scale")
                 with gr.Row():
                     p_steps = gr.Number(value=20, precision=0, label="Steps")
                     p_cfg = gr.Number(value=1.0, label="CFG")
@@ -1324,6 +1587,9 @@ def build_ui() -> gr.Blocks:
                 p_cfg,
                 p_guid,
                 p_args,
+                p_lora_repo,
+                p_lora_file,
+                p_lora_scale,
             ],
             outputs=[edit_preset, inp_preset, t2i_preset, p_msg],
         )

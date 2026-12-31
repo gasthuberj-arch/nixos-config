@@ -284,9 +284,15 @@
     homeassistant = {
       enable = true;
       port = 8123;
-      shellyPlugs.homelab = {
-        host = "192.168.178.75";
-        displayName = "Homelab";
+      shellyPlugs = {
+        homelab = {
+          host = "192.168.178.75";
+          displayName = "Homelab";
+        };
+        office_desk = {
+          host = "192.168.178.76";
+          displayName = "Office Desk";
+        };
       };
     };
 

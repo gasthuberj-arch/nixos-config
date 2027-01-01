@@ -7,10 +7,8 @@
 #   agent-dispatcher/agent-policy-watcher.py   DNS anomaly & quota watcher
 #   agent-dispatcher/proxy-policy-addon.py     mitmdump L7/SSRF/secretless addon
 #   agent-dispatcher/mint-github-app-token.sh  1-hour single-repo GitHub tokens
-#   agent-dispatcher/orb.sh                    `orb`: spawn/pause/delete/attach
-#   agent-dispatcher/agent-dispatch-once.sh    one issue -> batch orb -> PR
-#   agent-dispatcher/agent-dispatch-poll.sh    timer: parallel, blocker-aware poller
-#   agent-dispatcher/dispatch_helpers.py       spec rendering, blockers, slots
+#   agent-dispatcher/orb.py                    `orb`: spawn/pause/delete/attach/logs/gc
+#   agent-dispatcher/agent_dispatcher.py       batch dispatcher (`poll` & `once`) + helpers
 #
 # With only `enable = true` you get the isolated network and `sudo orb`
 # (no GitHub secrets needed; orbs then have no GitHub token). Set the GitHub
@@ -94,13 +92,15 @@
   vmUid = guestUsers.users.user.uid;
   vmGid = guestUsers.groups.user.gid;
 
-  # Everything orb.sh and the security daemons know about a slot comes from
+  # Everything orb.py and the security daemons know about a slot comes from
   # the evaluated guest.
-  slotsJson = pkgs.writeText "orb-slots.json" (builtins.toJSON (lib.mapAttrs (_: s: {
+  slotMap =
+    lib.mapAttrs (_: s: {
       launcher = lib.getExe s.launcher;
       inherit (s.derived) slotDir jobDir workspaceDir stateDir vsockSocket ip tapId;
     })
-    slotVms));
+    slotVms;
+  slotsJson = pkgs.writeText "orb-slots.json" (builtins.toJSON slotMap);
   orbRunDir = dirOf slotVms."1".derived.slotDir;
 
   slotQuotaDefs =
@@ -241,69 +241,83 @@
     text = builtins.readFile ./agent-dispatcher/mint-github-app-token.sh;
   };
 
-  dispatchHelpers = ./agent-dispatcher/dispatch_helpers.py;
+  orbConfigJson = pkgs.writeText "orb-config.json" (builtins.toJSON {
+    slots = slotMap;
+    orb_run_dir = orbRunDir;
+    orb_state_root = orbStateRoot;
+    agent_run_dir = runDir;
+    proxy_user = proxyUser;
+    monitoring_enabled = cfg.monitoring.enable;
+    proxy_enabled = cfg.proxy.enable;
+    secretless_guest = cfg.proxy.secretlessGuest;
+    proxy_ca_cert_file = proxyCaCertFile;
+    zfs_parent = zfsParent;
+    zfs_quota = zfsQuota;
+    vm_user = vmUser;
+    vm_uid = vmUid;
+    vm_gid = vmGid;
+    memory_max = "${toString (cfg.worker.memMb + 512)}M";
+    cpu_quota = "${toString (cfg.worker.vcpu * 100)}%";
+    timeout_seconds = cfg.worker.timeoutSeconds;
+    github_app = githubApp;
+    agy_repos = orbCfg.agyRepos;
+    llm_api_key_file = toString cfg.llmApiKeyFile;
+    llm_api_key_env = cfg.llmApiKeyEnvVar;
+    ssh_proxy = "${config.systemd.package}/lib/systemd/systemd-ssh-proxy";
+  });
 
   orb = pkgs.writeShellApplication {
     name = "orb";
     runtimeInputs =
       lib.optional githubApp mintToken
       ++ [config.boot.zfs.package]
-      ++ (with pkgs; [jq coreutils findutils gnused util-linux systemd nftables iproute2 openssl openssh python3]);
+      ++ (with pkgs; [coreutils util-linux systemd nftables iproute2 openssh python3]);
     runtimeEnv = {
-      ORB_SLOTS_JSON = slotsJson;
-      ORB_RUN_DIR = orbRunDir;
-      ORB_STATE_ROOT = orbStateRoot;
-      AGENT_RUN_DIR = runDir;
-      DISPATCH_HELPERS = dispatchHelpers;
-      PROXY_USER = proxyUser;
-      MONITORING_ENABLED = lib.boolToString cfg.monitoring.enable;
-      PROXY_ENABLED = lib.boolToString cfg.proxy.enable;
-      SECRETLESS_GUEST = lib.boolToString cfg.proxy.secretlessGuest;
-      PROXY_CA_CERT_FILE = proxyCaCertFile;
-      ZFS_PARENT = zfsParent;
-      ZFS_QUOTA = zfsQuota;
-      VM_USER = vmUser;
-      VM_UID = toString vmUid;
-      VM_GID = toString vmGid;
-      TIMEOUT_SECONDS = toString cfg.worker.timeoutSeconds;
-      SSH_PROXY = "${config.systemd.package}/lib/systemd/systemd-ssh-proxy";
-      MEMORY_MAX = "${toString (cfg.worker.memMb + 512)}M";
-      CPU_QUOTA = "${toString (cfg.worker.vcpu * 100)}%";
-      GITHUB_APP =
-        if githubApp
-        then "1"
-        else "0";
-      AGY_REPOS = lib.concatStringsSep " " orbCfg.agyRepos;
-      LLM_API_KEY_FILE = toString cfg.llmApiKeyFile;
-      LLM_API_KEY_ENV = cfg.llmApiKeyEnvVar;
+      ORB_CONFIG = orbConfigJson;
     };
-    # jq programs are single-quoted on purpose; their $vars are jq's.
-    excludeShellChecks = ["SC2016"];
-    text = builtins.readFile ./agent-dispatcher/orb.sh;
+    text = ''
+      export ORB_SELF_BIN
+      ORB_SELF_BIN="$(realpath "$0")"
+      exec python3 ${./agent-dispatcher/orb.py} "$@"
+    '';
   };
+
+  dispatchOnceConfigJson = pkgs.writeText "agent-dispatch-once-config.json" (builtins.toJSON {
+    inherit (cfg) repositories;
+    trigger_label = cfg.triggerLabel;
+    run_dir = runDir;
+    max_slots = orbCfg.maxConcurrent;
+    dispatch_once_bin = "";
+  });
 
   dispatchOnce = pkgs.writeShellApplication {
     name = "agent-dispatch-once";
-    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh jq coreutils python3]);
+    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh python3]);
     runtimeEnv = {
-      RUN_DIR = runDir;
-      TRIGGER_LABEL = cfg.triggerLabel;
-      DISPATCH_HELPERS = dispatchHelpers;
+      DISPATCH_CONFIG = dispatchOnceConfigJson;
     };
-    text = builtins.readFile ./agent-dispatcher/agent-dispatch-once.sh;
+    text = ''
+      exec python3 ${./agent-dispatcher/agent_dispatcher.py} once "$@"
+    '';
   };
+
+  dispatchPollConfigJson = pkgs.writeText "agent-dispatch-poll-config.json" (builtins.toJSON {
+    inherit (cfg) repositories;
+    trigger_label = cfg.triggerLabel;
+    run_dir = runDir;
+    max_slots = orbCfg.maxConcurrent;
+    dispatch_once_bin = lib.getExe dispatchOnce;
+  });
 
   dispatchPoll = pkgs.writeShellApplication {
     name = "agent-dispatch-poll";
-    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh jq coreutils python3 systemd]);
+    runtimeInputs = [mintToken orb] ++ (with pkgs; [gh python3 systemd]);
     runtimeEnv = {
-      REPOSITORIES = lib.concatStringsSep " " cfg.repositories;
-      TRIGGER_LABEL = cfg.triggerLabel;
-      ORB_SLOTS_JSON = slotsJson;
-      DISPATCH_HELPERS = dispatchHelpers;
-      DISPATCH_ONCE_BIN = lib.getExe dispatchOnce;
+      DISPATCH_CONFIG = dispatchPollConfigJson;
     };
-    text = builtins.readFile ./agent-dispatcher/agent-dispatch-poll.sh;
+    text = ''
+      exec python3 ${./agent-dispatcher/agent_dispatcher.py} poll "$@"
+    '';
   };
 
   # Secrets are runtime paths (sops-nix), never Nix paths: a Nix path literal

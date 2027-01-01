@@ -63,7 +63,7 @@ Done when the output is a self-contained, copy-pasteable prompt tailored to the 
 ### Primary sources (`gasthuberj-arch/nixos-config`)
 
 - `docs/adr/0006-persistent-agent-orbs.md`
-- `modules/services/agent-dispatcher/orb.sh`
-- `modules/services/agent-dispatcher/agent-dispatch-once.sh`
+- `modules/services/agent-dispatcher/orb.py`
+- `modules/services/agent-dispatcher/agent_dispatcher.py`
 - `modules/microvms/agent-worker.nix`
 - `modules/microvms/agent-job-runner.sh`

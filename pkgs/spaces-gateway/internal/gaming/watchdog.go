@@ -73,13 +73,21 @@ type Guard struct {
 
 // NewGuard creates a Guard with the given live detector and cooldown duration.
 func NewGuard(detector Detector, cooldown time.Duration) *Guard {
+	return NewGuardWithClock(detector, cooldown, time.Now)
+}
+
+// NewGuardWithClock creates a Guard sharing an injected clock seam with the orchestrator.
+func NewGuardWithClock(detector Detector, cooldown time.Duration, clock func() time.Time) *Guard {
 	if cooldown < 0 {
 		cooldown = 0
+	}
+	if clock == nil {
+		clock = time.Now
 	}
 	return &Guard{
 		detector: detector,
 		cooldown: cooldown,
-		now:      time.Now,
+		now:      clock,
 		locks:    make(map[string]int),
 	}
 }

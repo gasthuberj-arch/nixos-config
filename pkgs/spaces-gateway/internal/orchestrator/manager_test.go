@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,66 +15,81 @@ import (
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/space"
 )
 
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock(t time.Time) *fakeClock {
+	return &fakeClock{t: t}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
 type fakeDetector struct {
 	mu     sync.Mutex
 	active bool
 	reason string
+	onCall func()
 }
 
 func (f *fakeDetector) IsGamingActive() (bool, string) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.active, f.reason
+	active, reason, cb := f.active, f.reason, f.onCall
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return active, reason
 }
 
 type fakeRuntime struct {
 	mu      sync.Mutex
-	servers map[string]*http.Server
+	running map[int]string
 	started []string
 	stopped []string
 	managed []podman.ManagedContainer
 }
 
 func newFakeRuntime() *fakeRuntime {
-	return &fakeRuntime{servers: make(map[string]*http.Server)}
+	return &fakeRuntime{running: make(map[int]string)}
 }
 
 func (f *fakeRuntime) StartSpace(_ context.Context, spec podman.SpaceSpec) error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", spec.HostPort))
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok:" + spec.Slug))
-	})}
-	go srv.Serve(ln)
 	f.mu.Lock()
-	f.servers[spec.Slug] = srv
+	defer f.mu.Unlock()
+	f.running[spec.HostPort] = spec.Slug
 	f.started = append(f.started, spec.Slug)
-	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeRuntime) StopSpace(_ context.Context, slug string) error {
 	f.mu.Lock()
-	srv := f.servers[slug]
-	delete(f.servers, slug)
-	f.stopped = append(f.stopped, slug)
-	f.mu.Unlock()
-	if srv != nil {
-		_ = srv.Close()
+	defer f.mu.Unlock()
+	for port, s := range f.running {
+		if s == slug {
+			delete(f.running, port)
+		}
 	}
+	f.stopped = append(f.stopped, slug)
 	return nil
 }
 
-func (f *fakeRuntime) InspectState(_ context.Context, slug string) (string, error) {
+func (f *fakeRuntime) isPortReady(port int) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.servers[slug] != nil {
-		return "running", nil
-	}
-	return "", nil
+	_, ok := f.running[port]
+	return ok
 }
 
 func (f *fakeRuntime) ListManaged(_ context.Context) ([]podman.ManagedContainer, error) {
@@ -112,7 +125,7 @@ func waitForState(t *testing.T, m *Manager, slug, want string) SpaceStatus {
 		if st.State == want {
 			return st
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	st, _ := m.GetSpace(slug)
 	t.Fatalf("space %s did not reach state %q (last=%+v)", slug, want, st)
@@ -126,12 +139,17 @@ func TestSingleGPUMutexAndConcurrentCPU(t *testing.T) {
 	writeTestSpace(t, root, "cpu-c", "none", "10m")
 
 	rt := newFakeRuntime()
-	guard := gaming.NewGuard(&fakeDetector{}, 5*time.Second)
+	clk := newFakeClock(time.Now())
+	guard := gaming.NewGuardWithClock(&fakeDetector{}, 5*time.Second, clk.Now)
 	m := NewManager(Config{
 		DataDir:        root,
 		DefaultIdle:    space.DefaultIdleTimeout,
 		GamingPriority: true,
-		HealthInterval: 20 * time.Millisecond,
+		HealthInterval: 10 * time.Millisecond,
+		Clock:          clk.Now,
+		ReadinessProbe: func(_ context.Context, port int, _ string) bool {
+			return rt.isPortReady(port)
+		},
 	}, rt, guard)
 	defer m.Shutdown(context.Background())
 
@@ -166,16 +184,18 @@ func TestGamingPreemptionAndWakeBlock(t *testing.T) {
 
 	rt := newFakeRuntime()
 	det := &fakeDetector{}
-	now := time.Now()
-	guard := gaming.NewGuard(det, 30*time.Second)
-	guard.SetClock(func() time.Time { return now })
+	clk := newFakeClock(time.Now())
+	guard := gaming.NewGuardWithClock(det, 30*time.Second, clk.Now)
 
 	m := NewManager(Config{
 		DataDir:        root,
 		GamingPriority: true,
-		HealthInterval: 20 * time.Millisecond,
+		HealthInterval: 10 * time.Millisecond,
+		Clock:          clk.Now,
+		ReadinessProbe: func(_ context.Context, port int, _ string) bool {
+			return rt.isPortReady(port)
+		},
 	}, rt, guard)
-	m.SetClock(func() time.Time { return now })
 	defer m.Shutdown(context.Background())
 
 	_, _ = m.EnsureRunning(context.Background(), "gpu-a")
@@ -205,41 +225,116 @@ func TestGamingPreemptionAndWakeBlock(t *testing.T) {
 	}
 
 	// After cooldown expires, gpu-a wakes normally.
-	now = now.Add(31 * time.Second)
+	clk.Advance(31 * time.Second)
 	if _, err := m.EnsureRunning(context.Background(), "gpu-a"); err != nil {
 		t.Fatalf("expected wake allowed after cooldown, got %v", err)
 	}
 	waitForState(t, m, "gpu-a", StateRunning)
 }
 
-func TestIdleReaperRespectsActiveStreams(t *testing.T) {
+func TestIdleReaperAndIdempotentTrackStream(t *testing.T) {
 	root := t.TempDir()
 	writeTestSpace(t, root, "cpu-a", "none", "1m")
 
 	rt := newFakeRuntime()
-	now := time.Now()
+	clk := newFakeClock(time.Now())
+	guard := gaming.NewGuardWithClock(&fakeDetector{}, 0, clk.Now)
 	m := NewManager(Config{
 		DataDir:        root,
-		HealthInterval: 20 * time.Millisecond,
-	}, rt, gaming.NewGuard(&fakeDetector{}, 0))
-	m.SetClock(func() time.Time { return now })
+		HealthInterval: 10 * time.Millisecond,
+		Clock:          clk.Now,
+		ReadinessProbe: func(_ context.Context, port int, _ string) bool {
+			return rt.isPortReady(port)
+		},
+	}, rt, guard)
 	defer m.Shutdown(context.Background())
 
 	_, _ = m.EnsureRunning(context.Background(), "cpu-a")
 	waitForState(t, m, "cpu-a", StateRunning)
 
-	m.BeginStream("cpu-a")
-	now = now.Add(5 * time.Minute)
+	release1 := m.TrackStream("cpu-a")
+	release2 := m.TrackStream("cpu-a")
+	if st, _ := m.GetSpace("cpu-a"); st.ActiveStreams != 2 {
+		t.Fatalf("expected 2 active streams, got %d", st.ActiveStreams)
+	}
+
+	// Calling release1 twice must decrement only once.
+	release1()
+	release1()
+	if st, _ := m.GetSpace("cpu-a"); st.ActiveStreams != 1 {
+		t.Fatalf("expected 1 active stream after duplicate release, got %d", st.ActiveStreams)
+	}
+
+	clk.Advance(5 * time.Minute)
 	if reaped := m.ReapIdle(context.Background()); reaped != 0 {
 		t.Fatalf("must not reap space with active streams, reaped=%d", reaped)
 	}
 
-	m.EndStream("cpu-a")
-	now = now.Add(61 * time.Second)
+	release2()
+	clk.Advance(61 * time.Second)
 	if reaped := m.ReapIdle(context.Background()); reaped != 1 {
 		t.Fatalf("expected 1 reaped space, got %d", reaped)
 	}
 	if st, _ := m.GetSpace("cpu-a"); st.State != StateSleeping {
 		t.Fatalf("expected sleeping after idle reap, got %+v", st)
+	}
+}
+
+func TestStatusAndEnsureRunningReleaseMutexBeforeExternalCalls(t *testing.T) {
+	root := t.TempDir()
+	writeTestSpace(t, root, "gpu-a", "rocm", "1m")
+
+	rt := newFakeRuntime()
+	det := &fakeDetector{}
+	var m *Manager
+	var telemetryCalled, detectorCalled bool
+
+	det.onCall = func() {
+		detectorCalled = true
+		// Re-entering GetSpace acquires m.mu; if m.mu were held here this would deadlock.
+		if _, err := m.GetSpace("gpu-a"); err != nil {
+			t.Errorf("GetSpace inside detector callback failed: %v", err)
+		}
+	}
+
+	guard := gaming.NewGuardWithClock(det, 0, time.Now)
+	m = NewManager(Config{
+		DataDir:        root,
+		GamingPriority: true,
+		HealthInterval: 10 * time.Millisecond,
+		TelemetryReader: func() gaming.GPUTelemetry {
+			telemetryCalled = true
+			if _, err := m.GetSpace("gpu-a"); err != nil {
+				t.Errorf("GetSpace inside telemetry callback failed: %v", err)
+			}
+			return gaming.GPUTelemetry{Available: true, Card: "card0", VRAMTotalMB: 12288}
+		},
+		ReadinessProbe: func(_ context.Context, port int, _ string) bool {
+			return rt.isPortReady(port)
+		},
+		AllocatePort: func(inUse map[int]bool) (int, error) {
+			return 19001, nil
+		},
+	}, rt, guard)
+	defer m.Shutdown(context.Background())
+
+	st := m.Status()
+	if !telemetryCalled || !detectorCalled {
+		t.Fatalf("expected telemetry and detector called (telemetry=%v detector=%v)", telemetryCalled, detectorCalled)
+	}
+	if !st.GPU.Available || st.GPU.Card != "card0" {
+		t.Fatalf("unexpected telemetry snapshot: %+v", st.GPU)
+	}
+
+	detectorCalled = false
+	if _, err := m.EnsureRunning(context.Background(), "gpu-a"); err != nil {
+		t.Fatalf("EnsureRunning failed: %v", err)
+	}
+	if !detectorCalled {
+		t.Fatalf("expected detector called in EnsureRunning")
+	}
+	running := waitForState(t, m, "gpu-a", StateRunning)
+	if running.HostPort != 19001 {
+		t.Fatalf("expected injected AllocatePort 19001, got %d", running.HostPort)
 	}
 }

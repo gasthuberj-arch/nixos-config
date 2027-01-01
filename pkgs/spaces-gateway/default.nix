@@ -16,7 +16,7 @@ buildGoModule {
 
   checkPhase = ''
     runHook preCheck
-    go test -p 1 -v ./...
+    go test -v ./...
     runHook postCheck
   '';
 

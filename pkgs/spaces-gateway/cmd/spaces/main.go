@@ -3,13 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -17,9 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
-	"time"
 
-	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/gaming"
+	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/control"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/orchestrator"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/space"
 )
@@ -32,46 +29,77 @@ const (
 	defaultCacheDir     = "/downloads/hf-cache"
 )
 
+type cli struct {
+	clientFactory func(sock string) control.Client
+	stdout        io.Writer
+	stderr        io.Writer
+}
+
 func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(1)
+	c := &cli{
+		clientFactory: func(sock string) control.Client {
+			return control.NewUnixClient(sock)
+		},
+		stdout: os.Stdout,
+		stderr: os.Stderr,
 	}
-	cmd := os.Args[1]
-	args := os.Args[2:]
-	var err error
-	switch cmd {
-	case "list", "ls":
-		err = cmdList(args)
-	case "init":
-		err = cmdInit(args)
-	case "clone":
-		err = cmdClone(args)
-	case "build":
-		err = cmdBuild(args)
-	case "up", "start":
-		err = cmdUp(args)
-	case "sleep", "stop":
-		err = cmdSleep(args)
-	case "logs":
-		err = cmdLogs(args)
-	case "gaming":
-		err = cmdGaming(args)
-	case "cache":
-		err = cmdCache(args)
-	case "help", "-h", "--help":
-		usage()
-	default:
-		err = fmt.Errorf("unknown command %q", cmd)
-	}
-	if err != nil {
+	if err := c.run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "spaces: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func usage() {
-	fmt.Print(`Usage: spaces <command> [options]
+func run(args []string, client control.Client, stdout, stderr io.Writer) error {
+	c := &cli{
+		clientFactory: func(string) control.Client { return client },
+		stdout:        stdout,
+		stderr:        stderr,
+	}
+	return c.run(args)
+}
+
+func (c *cli) run(args []string) error {
+	if len(args) < 1 {
+		c.usage()
+		return errors.New("missing command")
+	}
+	cmd := args[0]
+	rest := args[1:]
+	switch cmd {
+	case "list", "ls":
+		return c.cmdList(rest)
+	case "init":
+		return c.cmdInit(rest)
+	case "clone":
+		return c.cmdClone(rest)
+	case "build":
+		return c.cmdBuild(rest)
+	case "up", "start":
+		return c.cmdUp(rest)
+	case "sleep", "stop":
+		return c.cmdSleep(rest)
+	case "logs":
+		return c.cmdLogs(rest)
+	case "gaming":
+		return c.cmdGaming(rest)
+	case "cache":
+		return c.cmdCache(rest)
+	case "help", "-h", "--help":
+		c.usage()
+		return nil
+	default:
+		return fmt.Errorf("unknown command %q", cmd)
+	}
+}
+
+func (c *cli) newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	return fs
+}
+
+func (c *cli) usage() {
+	fmt.Fprint(c.stdout, `Usage: spaces <command> [options]
 
 Commands:
   list                              List Spaces, states, GPU VRAM, and gaming mode
@@ -86,81 +114,36 @@ Commands:
 `)
 }
 
-func controlClient(sock string) *http.Client {
-	d := &net.Dialer{Timeout: 5 * time.Second}
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return d.DialContext(ctx, "unix", sock)
-			},
-		},
-		Timeout: 30 * time.Second,
-	}
-}
-
-func controlReq(sock, method, path string, out any) (int, error) {
-	c := controlClient(sock)
-	req, err := http.NewRequest(method, "http://d"+path, nil)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := c.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("connect to %s: %w (is spaces-gateway running?)", sock, err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return resp.StatusCode, err
-	}
-	if out != nil && len(body) > 0 {
-		if err := json.Unmarshal(body, out); err != nil {
-			return resp.StatusCode, fmt.Errorf("decode response: %w", err)
-		}
-	}
-	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusServiceUnavailable {
-		return resp.StatusCode, fmt.Errorf("request %s %s failed (%d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return resp.StatusCode, nil
-}
-
-type statusPayload struct {
-	Spaces      []orchestrator.SpaceStatus `json:"spaces"`
-	GPU         gaming.GPUTelemetry        `json:"gpu"`
-	Gaming      gaming.Status              `json:"gaming"`
-	ApexHost    string                     `json:"apex_host"`
-	CacheDir    string                     `json:"cache_dir"`
-	CacheSizeMB int64                      `json:"cache_size_mb"`
-}
-
-func cmdList(args []string) error {
-	fs := flag.NewFlagSet("list", flag.ExitOnError)
+func (c *cli) cmdList(args []string) error {
+	fs := c.newFlagSet("list")
 	sock := fs.String("control-sock", defaultControlSock, "Control socket path")
 	asJSON := fs.Bool("json", false, "Print raw JSON")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
-	var st statusPayload
-	if _, err := controlReq(*sock, http.MethodGet, "/v1/status", &st); err != nil {
+	st, err := c.clientFactory(*sock).Status(context.Background())
+	if err != nil {
 		return err
 	}
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(c.stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
 
 	if st.GPU.Available {
-		fmt.Printf("GPU: %s  VRAM: %d/%d MB  Busy: %d%%  Power: %.1f W  DPM: %s\n",
+		fmt.Fprintf(c.stdout, "GPU: %s  VRAM: %d/%d MB  Busy: %d%%  Power: %.1f W  DPM: %s\n",
 			st.GPU.Card, st.GPU.VRAMUsedMB, st.GPU.VRAMTotalMB, st.GPU.GPUBusyPct, st.GPU.PowerWatts, st.GPU.DPMLevel)
 	}
 	if st.Gaming.Active {
-		fmt.Printf("Gaming: ACTIVE (%s)\n", st.Gaming.Reason)
+		fmt.Fprintf(c.stdout, "Gaming: ACTIVE (%s)\n", st.Gaming.Reason)
 	} else {
-		fmt.Println("Gaming: inactive (GPU available)")
+		fmt.Fprintln(c.stdout, "Gaming: inactive (GPU available)")
 	}
-	fmt.Printf("HF Cache: %s (%.2f GB)\n\n", st.CacheDir, float64(st.CacheSizeMB)/1024.0)
+	fmt.Fprintf(c.stdout, "HF Cache: %s (%.2f GB)\n\n", st.CacheDir, float64(st.CacheSizeMB)/1024.0)
 
-	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	tw := tabwriter.NewWriter(c.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "SLUG\tSDK\tGPU\tSTATE\tURL\tINFO")
 	for _, sp := range st.Spaces {
 		info := sp.Message
@@ -175,12 +158,14 @@ func cmdList(args []string) error {
 	return tw.Flush()
 }
 
-func cmdInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
+func (c *cli) cmdInit(args []string) error {
+	fs := c.newFlagSet("init")
 	tmpl := fs.String("template", "gradio-rocm", "Template name under /etc/spaces/templates (e.g. gradio-rocm, gradio-vulkan, streamlit-cpu, llm-loop-lab, image-edit-studio, video-gen-studio)")
 	dataDir := fs.String("data-dir", defaultDataDir, "Spaces data directory")
 	templatesDir := fs.String("templates-dir", defaultTemplatesDir, "Templates directory")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: spaces init <slug> [--template <name>] (available under %s)", *templatesDir)
 	}
@@ -227,15 +212,17 @@ func cmdInit(args []string) error {
 			_ = os.WriteFile(p, []byte(updated), rel.mode)
 		}
 	}
-	fmt.Printf("Created %s from template %s.\nNext: spaces build %s\n", dst, *tmpl, slug)
+	fmt.Fprintf(c.stdout, "Created %s from template %s.\nNext: spaces build %s\n", dst, *tmpl, slug)
 	return nil
 }
 
-func cmdClone(args []string) error {
-	fset := flag.NewFlagSet("clone", flag.ExitOnError)
+func (c *cli) cmdClone(args []string) error {
+	fset := c.newFlagSet("clone")
 	gpu := fset.String("gpu", "none", "GPU mode (none, rocm, vulkan)")
 	dataDir := fset.String("data-dir", defaultDataDir, "Spaces data directory")
-	_ = fset.Parse(args)
+	if err := fset.Parse(args); err != nil {
+		return err
+	}
 	if fset.NArg() < 1 || fset.NArg() > 2 {
 		return fmt.Errorf("usage: spaces clone <hf-space-url> [slug] [--gpu none|rocm|vulkan]")
 	}
@@ -256,8 +243,8 @@ func cmdClone(args []string) error {
 		return fmt.Errorf("destination %s already exists", dst)
 	}
 	cmd := exec.Command("git", "clone", "--depth", "1", repoURL, dst)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = c.stdout
+	cmd.Stderr = c.stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("git clone failed: %w", err)
 	}
@@ -311,7 +298,7 @@ CMD %s
 		if err := os.WriteFile(dfPath, []byte(df), 0o644); err != nil {
 			return err
 		}
-		fmt.Printf("Generated %s (sdk=%s, port=%d)\n", dfPath, sdk, port)
+		fmt.Fprintf(c.stdout, "Generated %s (sdk=%s, port=%d)\n", dfPath, sdk, port)
 	}
 
 	mountCache := true
@@ -329,15 +316,17 @@ CMD %s
 		return err
 	}
 	_ = ensureSharedDataDir(filepath.Join(dst, "data"))
-	fmt.Printf("Cloned into %s.\nReview Dockerfile & space.json, then run: spaces build %s\n", dst, slug)
+	fmt.Fprintf(c.stdout, "Cloned into %s.\nReview Dockerfile & space.json, then run: spaces build %s\n", dst, slug)
 	return nil
 }
 
-func cmdBuild(args []string) error {
-	fs := flag.NewFlagSet("build", flag.ExitOnError)
+func (c *cli) cmdBuild(args []string) error {
+	fs := c.newFlagSet("build")
 	dataDir := fs.String("data-dir", defaultDataDir, "Spaces data directory")
 	podmanSock := fs.String("podman-sock", defaultPodmanSock, "Podman socket path")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: spaces build <slug>")
 	}
@@ -348,16 +337,18 @@ func cmdBuild(args []string) error {
 	dir := filepath.Join(*dataDir, slug)
 	tag := space.DefaultImagePrefix + slug + ":latest"
 	cmd := exec.Command("podman", "--remote", "--url", "unix://"+*podmanSock, "build", "-t", tag, dir)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = c.stdout
+	cmd.Stderr = c.stderr
 	cmd.Stdin = os.Stdin
 	return cmd.Run()
 }
 
-func cmdUp(args []string) error {
-	fs := flag.NewFlagSet("up", flag.ExitOnError)
+func (c *cli) cmdUp(args []string) error {
+	fs := c.newFlagSet("up")
 	sock := fs.String("control-sock", defaultControlSock, "Control socket path")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: spaces up <slug>")
 	}
@@ -365,29 +356,31 @@ func cmdUp(args []string) error {
 	if err := space.ValidateSlug(slug); err != nil {
 		return err
 	}
-	var out map[string]any
-	code, err := controlReq(*sock, http.MethodPost, "/v1/spaces/"+slug+"/start", &out)
-	if code == http.StatusServiceUnavailable {
+	out, err := c.clientFactory(*sock).Start(context.Background(), slug)
+	var conflict *control.StartConflictError
+	if errors.As(err, &conflict) {
 		return fmt.Errorf("GPU reserved for gaming; try again after gaming finishes")
 	}
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Space %s: %v (%v)\n", slug, out["state"], out["message"])
+	fmt.Fprintf(c.stdout, "Space %s: %s (%s)\n", slug, out.State, out.Message)
 	return nil
 }
 
-func cmdSleep(args []string) error {
-	fs := flag.NewFlagSet("sleep", flag.ExitOnError)
+func (c *cli) cmdSleep(args []string) error {
+	fs := c.newFlagSet("sleep")
 	sock := fs.String("control-sock", defaultControlSock, "Control socket path")
 	allGPU := fs.Bool("all-gpu", false, "Sleep all running local GPU Spaces")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	if *allGPU {
-		var out map[string]int
-		if _, err := controlReq(*sock, http.MethodPost, "/v1/sleep-all-gpu", &out); err != nil {
+		out, err := c.clientFactory(*sock).SleepAllGPU(context.Background())
+		if err != nil {
 			return err
 		}
-		fmt.Printf("Stopped %d GPU Space(s).\n", out["stopped"])
+		fmt.Fprintf(c.stdout, "Stopped %d GPU Space(s).\n", out.Stopped)
 		return nil
 	}
 	if fs.NArg() != 1 {
@@ -397,19 +390,21 @@ func cmdSleep(args []string) error {
 	if err := space.ValidateSlug(slug); err != nil {
 		return err
 	}
-	var out orchestrator.SpaceStatus
-	if _, err := controlReq(*sock, http.MethodPost, "/v1/spaces/"+slug+"/sleep", &out); err != nil {
+	out, err := c.clientFactory(*sock).Sleep(context.Background(), slug)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("Space %s: %s\n", slug, out.State)
+	fmt.Fprintf(c.stdout, "Space %s: %s\n", slug, out.State)
 	return nil
 }
 
-func cmdLogs(args []string) error {
-	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+func (c *cli) cmdLogs(args []string) error {
+	fs := c.newFlagSet("logs")
 	sock := fs.String("control-sock", defaultControlSock, "Control socket path")
 	tail := fs.Int("tail", 200, "Number of lines to show")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: spaces logs <slug> [--tail N]")
 	}
@@ -417,47 +412,47 @@ func cmdLogs(args []string) error {
 	if err := space.ValidateSlug(slug); err != nil {
 		return err
 	}
-	var out struct {
-		Logs string `json:"logs"`
-	}
-	if _, err := controlReq(*sock, http.MethodGet, fmt.Sprintf("/v1/spaces/%s/logs?tail=%d", slug, *tail), &out); err != nil {
+	out, err := c.clientFactory(*sock).Logs(context.Background(), slug, *tail)
+	if err != nil {
 		return err
 	}
-	fmt.Print(out.Logs)
+	fmt.Fprint(c.stdout, out.Logs)
 	return nil
 }
 
-func cmdGaming(args []string) error {
+func (c *cli) cmdGaming(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: spaces gaming lock|unlock|status [--source NAME]")
 	}
 	action := args[0]
-	fs := flag.NewFlagSet("gaming", flag.ExitOnError)
+	fs := c.newFlagSet("gaming")
 	sock := fs.String("control-sock", defaultControlSock, "Control socket path")
 	source := fs.String("source", "manual", "Lock source (manual, gamemode, sunshine)")
-	_ = fs.Parse(args[1:])
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
 
+	client := c.clientFactory(*sock)
 	switch action {
 	case "lock":
-		var out map[string]any
-		if _, err := controlReq(*sock, http.MethodPost, "/v1/gaming/lock?source="+url.QueryEscape(*source), &out); err != nil {
+		out, err := client.GamingLock(context.Background(), *source)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("Gaming lock acquired (source=%s, preempted=%v)\n", *source, out["stopped_gpu_spaces"])
+		fmt.Fprintf(c.stdout, "Gaming lock acquired (source=%s, preempted=%d)\n", *source, out.StoppedGPUSpaces)
 		return nil
 	case "unlock":
-		var out map[string]any
-		if _, err := controlReq(*sock, http.MethodPost, "/v1/gaming/unlock?source="+url.QueryEscape(*source), &out); err != nil {
+		if _, err := client.GamingUnlock(context.Background(), *source); err != nil {
 			return err
 		}
-		fmt.Printf("Gaming lock released (source=%s)\n", *source)
+		fmt.Fprintf(c.stdout, "Gaming lock released (source=%s)\n", *source)
 		return nil
 	case "status":
-		var st statusPayload
-		if _, err := controlReq(*sock, http.MethodGet, "/v1/status", &st); err != nil {
+		st, err := client.Status(context.Background())
+		if err != nil {
 			return err
 		}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(c.stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(st.Gaming)
 	default:
@@ -465,27 +460,25 @@ func cmdGaming(args []string) error {
 	}
 }
 
-func cmdCache(args []string) error {
+func (c *cli) cmdCache(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: spaces cache status|prune [--dir PATH]")
 	}
 	action := args[0]
-	fset := flag.NewFlagSet("cache", flag.ExitOnError)
+	fset := c.newFlagSet("cache")
 	dir := fset.String("dir", defaultCacheDir, "Shared Hugging Face cache directory")
-	_ = fset.Parse(args[1:])
+	if err := fset.Parse(args[1:]); err != nil {
+		return err
+	}
 
 	switch action {
 	case "status":
-		var total int64
-		_ = filepath.WalkDir(*dir, func(_ string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				if info, err := d.Info(); err == nil {
-					total += info.Size()
-				}
-			}
+		stats := control.InspectCache(*dir)
+		if !stats.Exists {
+			fmt.Fprintf(c.stdout, "Cache dir: %s (does not exist)\n", *dir)
 			return nil
-		})
-		fmt.Printf("Cache dir: %s\nSize: %.2f GB (%d MB)\n", *dir, float64(total)/(1024*1024*1024), total/(1024*1024))
+		}
+		fmt.Fprintf(c.stdout, "Cache dir: %s\nSize: %.2f GB (%d MB)\n", *dir, float64(stats.Bytes)/(1024*1024*1024), stats.SizeMB)
 		return nil
 	case "prune":
 		entries, err := os.ReadDir(*dir)
@@ -497,7 +490,7 @@ func cmdCache(args []string) error {
 				return err
 			}
 		}
-		fmt.Printf("Cleared %d item(s) from %s\n", len(entries), *dir)
+		fmt.Fprintf(c.stdout, "Cleared %d item(s) from %s\n", len(entries), *dir)
 		return nil
 	default:
 		return fmt.Errorf("unknown cache action %q", action)

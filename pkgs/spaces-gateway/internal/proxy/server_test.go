@@ -3,7 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
-	"fmt"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -14,19 +14,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/control"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/gaming"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/orchestrator"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/podman"
 )
 
 type sseRuntime struct {
-	srv *http.Server
+	ln   net.Listener
+	port int
+	srv  *http.Server
+}
+
+func newSSERuntime(t *testing.T) *sseRuntime {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &sseRuntime{
+		ln:   ln,
+		port: ln.Addr().(*net.TCPAddr).Port,
+	}
 }
 
 func (r *sseRuntime) StartSpace(_ context.Context, spec podman.SpaceSpec) error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", spec.HostPort))
-	if err != nil {
-		return err
+	ln := r.ln
+	if ln == nil {
+		var err error
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		r.ln = ln
+		r.port = ln.Addr().(*net.TCPAddr).Port
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
@@ -58,12 +79,19 @@ func (r *sseRuntime) StartSpace(_ context.Context, spec podman.SpaceSpec) error 
 
 func (r *sseRuntime) StopSpace(_ context.Context, _ string) error {
 	if r.srv != nil {
-		return r.srv.Close()
+		err := r.srv.Close()
+		r.srv = nil
+		r.ln = nil
+		return err
+	}
+	if r.ln != nil {
+		err := r.ln.Close()
+		r.ln = nil
+		return err
 	}
 	return nil
 }
 
-func (r *sseRuntime) InspectState(_ context.Context, _ string) (string, error) { return "", nil }
 func (r *sseRuntime) ListManaged(_ context.Context) ([]podman.ManagedContainer, error) {
 	return nil, nil
 }
@@ -81,13 +109,16 @@ func TestProxyWakeSSEAndGamingBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rt := &sseRuntime{}
+	rt := newSSERuntime(t)
 	guard := gaming.NewGuard(nil, 0)
 	mgr := orchestrator.NewManager(orchestrator.Config{
 		DataDir:        root,
 		ModelCacheDir:  t.TempDir(),
 		GamingPriority: true,
 		HealthInterval: 20 * time.Millisecond,
+		AllocatePort: func(map[int]bool) (int, error) {
+			return rt.port, nil
+		},
 	}, rt, guard)
 	defer mgr.Shutdown(context.Background())
 
@@ -119,6 +150,22 @@ func TestProxyWakeSSEAndGamingBlock(t *testing.T) {
 		t.Fatalf("unexpected portal body")
 	}
 
+	// Portal /api/spaces delegates to internal/control.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/spaces", nil)
+	req.Host = "spaces.homelab.lan"
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("portal /api/spaces failed: %v %v", resp, err)
+	}
+	var st control.StatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/spaces: %v", err)
+	}
+	resp.Body.Close()
+	if st.ApexHost != "spaces.homelab.lan" || len(st.Spaces) != 1 || st.Spaces[0].Slug != "demo" {
+		t.Fatalf("unexpected /api/spaces payload: %+v", st)
+	}
+
 	// First hit to subdomain triggers async wake and returns 503 waking page.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/", nil)
 	req.Host = "demo.spaces.homelab.lan"
@@ -135,7 +182,7 @@ func TestProxyWakeSSEAndGamingBlock(t *testing.T) {
 	// Wait until running.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, _ := mgr.GetSpace("demo"); st.State == orchestrator.StateRunning {
+		if sp, _ := mgr.GetSpace("demo"); sp.State == orchestrator.StateRunning {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

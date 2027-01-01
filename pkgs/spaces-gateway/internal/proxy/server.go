@@ -1,20 +1,15 @@
 package proxy
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
-	"io/fs"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"path/filepath"
-	"strconv"
 	"strings"
-	"time"
 
+	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/control"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/gaming"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/orchestrator"
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/space"
@@ -27,11 +22,34 @@ type ServerConfig struct {
 	ModelCacheDir string
 }
 
+type portalViewData struct {
+	ApexHost string
+	CacheDir string
+}
+
+type wakingViewData struct {
+	Space    orchestrator.SpaceStatus
+	ApexHost string
+}
+
+type lockedViewData struct {
+	Space    orchestrator.SpaceStatus
+	Gaming   gaming.Status
+	ApexHost string
+}
+
+type gamingActiveStatusResponse struct {
+	State  string                   `json:"state"`
+	Space  orchestrator.SpaceStatus `json:"space"`
+	Gaming gaming.Status            `json:"gaming"`
+}
+
 // Server serves the Spaces portal UI, subdomain wake-on-request reverse proxy,
-// and Unix control-socket API.
+// and delegates /v1/* and /api/* control APIs to internal/control.
 type Server struct {
 	cfg    ServerConfig
 	mgr    *orchestrator.Manager
+	ctrl   *control.Handler
 	portal *template.Template
 	waking *template.Template
 	locked *template.Template
@@ -39,9 +57,11 @@ type Server struct {
 
 // NewServer constructs a Server.
 func NewServer(cfg ServerConfig, mgr *orchestrator.Manager) *Server {
+	apex := strings.ToLower(cfg.Subdomain + "." + cfg.Domain)
 	return &Server{
 		cfg:    cfg,
 		mgr:    mgr,
+		ctrl:   control.NewHandler(mgr, apex, cfg.ModelCacheDir),
 		portal: template.Must(template.New("portal").Parse(portalHTML)),
 		waking: template.Must(template.New("waking").Parse(wakingHTML)),
 		locked: template.Must(template.New("locked").Parse(gamingLockedHTML)),
@@ -80,7 +100,7 @@ func (s *Server) ExtractSlug(hostHeader string) (slug string, isApex bool) {
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
-			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+			control.WriteJSON(w, http.StatusOK, control.HealthResponse{Status: "ok"})
 			return
 		}
 		slug, isApex := s.ExtractSlug(r.Host)
@@ -98,34 +118,7 @@ func (s *Server) Handler() http.Handler {
 
 // ControlHandler returns the API handler mounted on /run/spaces/control.sock.
 func (s *Server) ControlHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		switch {
-		case r.Method == http.MethodGet && path == "/v1/status":
-			s.handleAPIStatus(w, r)
-		case r.Method == http.MethodPost && path == "/v1/sleep-all-gpu":
-			n := s.mgr.SleepAllGPU(r.Context(), "manual sleep-all-gpu")
-			writeJSON(w, http.StatusOK, map[string]int{"stopped": n})
-		case r.Method == http.MethodPost && path == "/v1/gaming/lock":
-			src := r.URL.Query().Get("source")
-			if src == "" {
-				src = "manual"
-			}
-			st, stopped := s.mgr.AcquireGamingLock(r.Context(), src)
-			writeJSON(w, http.StatusOK, map[string]any{"gaming": st, "stopped_gpu_spaces": stopped})
-		case r.Method == http.MethodPost && path == "/v1/gaming/unlock":
-			src := r.URL.Query().Get("source")
-			if src == "" {
-				src = "manual"
-			}
-			st := s.mgr.ReleaseGamingLock(src)
-			writeJSON(w, http.StatusOK, map[string]any{"gaming": st})
-		case strings.HasPrefix(path, "/v1/spaces/"):
-			s.handleSpaceAPI(w, r, strings.TrimPrefix(path, "/v1/spaces/"))
-		default:
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-		}
-	})
+	return s.ctrl.ControlHandler()
 }
 
 func (s *Server) handlePortal(w http.ResponseWriter, r *http.Request) {
@@ -133,107 +126,14 @@ func (s *Server) handlePortal(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = s.portal.Execute(w, map[string]any{
-			"ApexHost": s.apexHost(),
-			"CacheDir": s.cfg.ModelCacheDir,
+		_ = s.portal.Execute(w, portalViewData{
+			ApexHost: s.apexHost(),
+			CacheDir: s.cfg.ModelCacheDir,
 		})
-	case path == "/api/spaces" && r.Method == http.MethodGet:
-		s.handleAPIStatus(w, r)
-	case path == "/api/gaming/lock" && r.Method == http.MethodPost:
-		st, stopped := s.mgr.AcquireGamingLock(r.Context(), "manual")
-		writeJSON(w, http.StatusOK, map[string]any{"gaming": st, "stopped_gpu_spaces": stopped})
-	case path == "/api/gaming/unlock" && r.Method == http.MethodPost:
-		st := s.mgr.ReleaseGamingLock("manual")
-		writeJSON(w, http.StatusOK, map[string]any{"gaming": st})
-	case strings.HasPrefix(path, "/api/spaces/"):
-		s.handleSpaceAPI(w, r, strings.TrimPrefix(path, "/api/spaces/"))
+	case strings.HasPrefix(path, "/api/"):
+		s.ctrl.PortalAPIHandler().ServeHTTP(w, r)
 	default:
 		http.NotFound(w, r)
-	}
-}
-
-func (s *Server) handleAPIStatus(w http.ResponseWriter, _ *http.Request) {
-	st := s.mgr.Status()
-	resp := struct {
-		Spaces        []orchestrator.SpaceStatus `json:"spaces"`
-		GPU           gaming.GPUTelemetry        `json:"gpu"`
-		Gaming        gaming.Status              `json:"gaming"`
-		ApexHost      string                     `json:"apex_host"`
-		CacheDir      string                     `json:"cache_dir"`
-		CacheSizeMB   int64                      `json:"cache_size_mb"`
-		CacheExists   bool                       `json:"cache_exists"`
-	}{
-		Spaces:   st.Spaces,
-		GPU:      st.GPU,
-		Gaming:   st.Gaming,
-		ApexHost: s.apexHost(),
-		CacheDir: s.cfg.ModelCacheDir,
-	}
-	if sizeMB, ok := dirSizeMB(s.cfg.ModelCacheDir); ok {
-		resp.CacheSizeMB = sizeMB
-		resp.CacheExists = true
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleSpaceAPI(w http.ResponseWriter, r *http.Request, rest string) {
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "invalid path"})
-		return
-	}
-	slug, action := parts[0], parts[1]
-	if err := space.ValidateSlug(slug); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-
-	switch {
-	case action == "start" && r.Method == http.MethodPost:
-		st, err := s.mgr.EnsureRunning(r.Context(), slug)
-		if errors.Is(err, orchestrator.ErrSpaceNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		if errors.Is(err, orchestrator.ErrGamingActive) {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "space": st})
-			return
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusAccepted, st)
-	case action == "sleep" && r.Method == http.MethodPost:
-		if err := s.mgr.Sleep(r.Context(), slug); err != nil {
-			code := http.StatusInternalServerError
-			if errors.Is(err, orchestrator.ErrSpaceNotFound) {
-				code = http.StatusNotFound
-			}
-			writeJSON(w, code, map[string]string{"error": err.Error()})
-			return
-		}
-		st, _ := s.mgr.GetSpace(slug)
-		writeJSON(w, http.StatusOK, st)
-	case action == "logs" && r.Method == http.MethodGet:
-		tail := 200
-		if q := r.URL.Query().Get("tail"); q != "" {
-			if n, err := strconv.Atoi(q); err == nil && n > 0 && n <= 2000 {
-				tail = n
-			}
-		}
-		logs, err := s.mgr.Logs(r.Context(), slug, tail)
-		if errors.Is(err, orchestrator.ErrSpaceNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"slug": slug, "logs": logs})
-	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "unsupported action"})
 	}
 }
 
@@ -248,30 +148,34 @@ func (s *Server) handleSpace(w http.ResponseWriter, r *http.Request, slug string
 	if errors.Is(err, orchestrator.ErrGamingActive) {
 		// Allow status polling from the locked page.
 		if r.URL.Path == "/__spaces/status" {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"state": "gaming_active", "space": st, "gaming": s.mgr.GamingStatus()})
+			control.WriteJSON(w, http.StatusServiceUnavailable, gamingActiveStatusResponse{
+				State:  "gaming_active",
+				Space:  st,
+				Gaming: s.mgr.GamingStatus(),
+			})
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Retry-After", "10")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = s.locked.Execute(w, map[string]any{
-			"Space":    st,
-			"Gaming":   s.mgr.GamingStatus(),
-			"ApexHost": s.apexHost(),
+		_ = s.locked.Execute(w, lockedViewData{
+			Space:    st,
+			Gaming:   s.mgr.GamingStatus(),
+			ApexHost: s.apexHost(),
 		})
 		return
 	}
 	if r.URL.Path == "/__spaces/status" {
-		writeJSON(w, http.StatusOK, st)
+		control.WriteJSON(w, http.StatusOK, st)
 		return
 	}
 	if st.State != orchestrator.StateRunning || st.HostPort == 0 {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Retry-After", "2")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = s.waking.Execute(w, map[string]any{
-			"Space":    st,
-			"ApexHost": s.apexHost(),
+		_ = s.waking.Execute(w, wakingViewData{
+			Space:    st,
+			ApexHost: s.apexHost(),
 		})
 		return
 	}
@@ -295,8 +199,8 @@ func (s *Server) handleSpace(w http.ResponseWriter, r *http.Request, slug string
 		return
 	}
 
-	s.mgr.BeginStream(slug)
-	defer s.mgr.EndStream(slug)
+	release := s.mgr.TrackStream(slug)
+	defer release()
 
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.FlushInterval = -1 // Flush immediately for Gradio SSE streams.
@@ -311,45 +215,11 @@ func (s *Server) handleSpace(w http.ResponseWriter, r *http.Request, slug string
 		req.Header.Set("X-Forwarded-Host", origHost)
 	}
 	rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
-		// If the container just died or was preempted mid-request, show friendly status.
-		s.mgr.Touch(slug)
+		// release() refreshes lastActivity when ServeHTTP unwinds.
 		http.Error(rw, "Space backend unavailable: "+proxyErr.Error(), http.StatusBadGateway)
 	}
 	rp.ServeHTTP(w, r)
 }
-
-func dirSizeMB(root string) (int64, bool) {
-	if root == "" {
-		return 0, false
-	}
-	var total int64
-	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if !d.IsDir() {
-			if info, err := d.Info(); err == nil {
-				total += info.Size()
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, false
-	}
-	return total / (1024 * 1024), true
-}
-
-func writeJSON(w http.ResponseWriter, code int, v any) {
-	var buf bytes.Buffer
-	_ = json.NewEncoder(&buf).Encode(v)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_, _ = w.Write(buf.Bytes())
-}
-
-// Unused helper guard avoided by calling writeJSON directly; keep StatusCode check simple.
-var _ = time.Second
 
 const portalHTML = `<!doctype html>
 <html lang="en">

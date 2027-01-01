@@ -35,13 +35,15 @@ func main() {
 	flag.Parse()
 
 	rt := podman.NewClient(*podmanSock)
-	guard := gaming.NewGuard(gaming.NewProcDetector(), *gamingCooldown)
+	clock := time.Now
+	guard := gaming.NewGuardWithClock(gaming.NewProcDetector(), *gamingCooldown, clock)
 	mgr := orchestrator.NewManager(orchestrator.Config{
 		DataDir:         *dataDir,
 		ModelCacheDir:   *modelCacheDir,
 		DefaultIdle:     *idleTimeout,
 		ROCMGfxOverride: *rocmGfxOverride,
 		GamingPriority:  *gamingPriority,
+		Clock:           clock,
 	}, rt, guard)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

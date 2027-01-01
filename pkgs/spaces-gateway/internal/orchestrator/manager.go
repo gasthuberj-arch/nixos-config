@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gasthuberj-arch/nixos-config/spaces-gateway/internal/gaming"
@@ -33,7 +34,7 @@ var (
 	ErrGamingActive  = errors.New("GPU reserved for gaming")
 )
 
-// Config controls orchestrator behavior.
+// Config controls orchestrator behavior and optional seams for testing.
 type Config struct {
 	DataDir         string
 	ModelCacheDir   string
@@ -45,6 +46,10 @@ type Config struct {
 	ReapInterval    time.Duration
 	GamingPoll      time.Duration
 	StopTimeout     time.Duration
+	Clock           func() time.Time
+	TelemetryReader func() gaming.GPUTelemetry
+	ReadinessProbe  func(ctx context.Context, hostPort int, healthPath string) bool
+	AllocatePort    func(inUse map[int]bool) (int, error)
 }
 
 // SpaceStatus is the public snapshot returned to the portal UI, API, and CLI.
@@ -87,11 +92,13 @@ type spaceEntry struct {
 // Manager coordinates Space container lifecycles, single-GPU exclusivity,
 // idle auto-sleep, and gaming priority preemption.
 type Manager struct {
-	cfg        Config
-	runtime    podman.Runtime
-	gaming     *gaming.Guard
-	httpClient *http.Client
-	now        func() time.Time
+	cfg            Config
+	runtime        podman.Runtime
+	gaming         *gaming.Guard
+	now            atomic.Pointer[func() time.Time]
+	telemetry      func() gaming.GPUTelemetry
+	readinessProbe func(ctx context.Context, hostPort int, healthPath string) bool
+	allocatePortFn func(inUse map[int]bool) (int, error)
 
 	mu     sync.Mutex
 	gpuMu  sync.Mutex
@@ -115,26 +122,75 @@ func NewManager(cfg Config, runtime podman.Runtime, guard *gaming.Guard) *Manage
 	if cfg.StopTimeout <= 0 {
 		cfg.StopTimeout = 15 * time.Second
 	}
-	return &Manager{
-		cfg:     cfg,
-		runtime: runtime,
-		gaming:  guard,
-		httpClient: &http.Client{
+	clock := cfg.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	telemetry := cfg.TelemetryReader
+	if telemetry == nil {
+		drmRoot := cfg.DRMRoot
+		telemetry = func() gaming.GPUTelemetry {
+			return gaming.ReadGPUTelemetry(drmRoot)
+		}
+	}
+	probe := cfg.ReadinessProbe
+	if probe == nil {
+		httpClient := &http.Client{
 			Timeout: 2 * time.Second,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
-		},
-		now:    time.Now,
-		spaces: make(map[string]*spaceEntry),
+		}
+		probe = func(ctx context.Context, hostPort int, healthPath string) bool {
+			healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", hostPort, healthPath)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+			if err != nil {
+				return false
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				return false
+			}
+			resp.Body.Close()
+			return resp.StatusCode < 500
+		}
 	}
+	allocPort := cfg.AllocatePort
+	if allocPort == nil {
+		allocPort = defaultAllocatePort
+	}
+	m := &Manager{
+		cfg:            cfg,
+		runtime:        runtime,
+		gaming:         guard,
+		telemetry:      telemetry,
+		readinessProbe: probe,
+		allocatePortFn: allocPort,
+		spaces:         make(map[string]*spaceEntry),
+	}
+	m.now.Store(&clock)
+	return m
+}
+
+func defaultAllocatePort(inUse map[int]bool) (int, error) {
+	for p := portRangeStart; p <= portRangeEnd; p++ {
+		if !inUse[p] {
+			return p, nil
+		}
+	}
+	return 0, errors.New("no free host ports in 17800-17899")
 }
 
 // SetClock overrides time.Now (intended for tests).
 func (m *Manager) SetClock(fn func() time.Time) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.now = fn
+	if fn == nil {
+		fn = time.Now
+	}
+	m.now.Store(&fn)
+}
+
+func (m *Manager) clockNow() time.Time {
+	return (*m.now.Load())()
 }
 
 // ReconcileOrphans stops any leftover homelab.spaces.managed containers on startup.
@@ -237,9 +293,12 @@ func (m *Manager) Status() SystemStatus {
 	if m.gaming != nil {
 		gStatus = m.gaming.Status()
 	}
+	// Read GPU sysfs telemetry and gaming status outside m.mu so /proc and sysfs
+	// walks never block concurrent proxy traffic or state transitions.
+	gpuTel := m.telemetry()
+	now := m.clockNow()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.now()
 	out := make([]SpaceStatus, 0, len(m.spaces))
 	for _, e := range m.spaces {
 		out = append(out, m.snapshotLocked(e, now))
@@ -247,7 +306,7 @@ func (m *Manager) Status() SystemStatus {
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return SystemStatus{
 		Spaces: out,
-		GPU:    gaming.ReadGPUTelemetry(m.cfg.DRMRoot),
+		GPU:    gpuTel,
 		Gaming: gStatus,
 	}
 }
@@ -255,13 +314,14 @@ func (m *Manager) Status() SystemStatus {
 // GetSpace returns the snapshot and target backend port for slug.
 func (m *Manager) GetSpace(slug string) (SpaceStatus, error) {
 	_ = m.Reload()
+	now := m.clockNow()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, ok := m.spaces[slug]
 	if !ok {
 		return SpaceStatus{}, ErrSpaceNotFound
 	}
-	return m.snapshotLocked(e, m.now()), nil
+	return m.snapshotLocked(e, now), nil
 }
 
 func (m *Manager) snapshotLocked(e *spaceEntry, now time.Time) SpaceStatus {
@@ -297,7 +357,9 @@ func (m *Manager) snapshotLocked(e *spaceEntry, now time.Time) SpaceStatus {
 // Returns ErrGamingActive if a local GPU Space is requested while gaming priority is active.
 func (m *Manager) EnsureRunning(ctx context.Context, slug string) (SpaceStatus, error) {
 	_ = m.Reload()
+	_ = ctx
 
+	now := m.clockNow()
 	m.mu.Lock()
 	e, ok := m.spaces[slug]
 	if !ok {
@@ -305,34 +367,69 @@ func (m *Manager) EnsureRunning(ctx context.Context, slug string) (SpaceStatus, 
 		return SpaceStatus{}, ErrSpaceNotFound
 	}
 	if e.state == StateRunning {
-		e.lastActivity = m.now()
-		snap := m.snapshotLocked(e, m.now())
+		e.lastActivity = now
+		snap := m.snapshotLocked(e, now)
 		m.mu.Unlock()
 		return snap, nil
 	}
-	if e.manifest.IsLocalGPU() && m.cfg.GamingPriority && m.gaming != nil {
-		if gst := m.gaming.Status(); gst.Active {
-			snap := m.snapshotLocked(e, m.now())
-			snap.Message = "GPU reserved for gaming (" + gst.Reason + ")"
+	needGamingCheck := e.manifest.IsLocalGPU() && m.cfg.GamingPriority && m.gaming != nil
+	if !needGamingCheck {
+		if e.state == StateWaking {
+			snap := m.snapshotLocked(e, now)
 			m.mu.Unlock()
-			return snap, ErrGamingActive
+			return snap, nil
 		}
+		wakeCtx, cancel := context.WithCancel(context.Background())
+		e.state = StateWaking
+		e.message = "Starting container..."
+		e.lastErr = ""
+		e.wakeCancel = cancel
+		mf := e.manifest
+		snap := m.snapshotLocked(e, now)
+		m.mu.Unlock()
+
+		go m.wakeSequence(wakeCtx, mf)
+		return snap, nil
+	}
+	m.mu.Unlock()
+
+	// Evaluate gaming status outside m.mu so /proc scans never hold the manager lock.
+	gst := m.gaming.Status()
+
+	now = m.clockNow()
+	m.mu.Lock()
+	e, ok = m.spaces[slug]
+	if !ok {
+		m.mu.Unlock()
+		return SpaceStatus{}, ErrSpaceNotFound
+	}
+	if e.state == StateRunning {
+		e.lastActivity = now
+		snap := m.snapshotLocked(e, now)
+		m.mu.Unlock()
+		return snap, nil
+	}
+	if e.manifest.IsLocalGPU() && gst.Active {
+		snap := m.snapshotLocked(e, now)
+		snap.Message = "GPU reserved for gaming (" + gst.Reason + ")"
+		m.mu.Unlock()
+		return snap, ErrGamingActive
 	}
 	if e.state == StateWaking {
-		snap := m.snapshotLocked(e, m.now())
+		snap := m.snapshotLocked(e, now)
 		m.mu.Unlock()
 		return snap, nil
 	}
 
-	// Transition to waking and launch async startup goroutine.
+	// Transition to waking and launch async startup goroutine with a detached
+	// context so client disconnects cannot cancel an in-flight container boot.
 	wakeCtx, cancel := context.WithCancel(context.Background())
-	_ = ctx
 	e.state = StateWaking
 	e.message = "Starting container..."
 	e.lastErr = ""
 	e.wakeCancel = cancel
 	mf := e.manifest
-	snap := m.snapshotLocked(e, m.now())
+	snap := m.snapshotLocked(e, now)
 	m.mu.Unlock()
 
 	go m.wakeSequence(wakeCtx, mf)
@@ -396,7 +493,7 @@ func (m *Manager) wakeSequence(ctx context.Context, mf space.Manifest) {
 
 	m.setMessage(mf.Slug, "Waiting for app readiness...")
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", hostPort, mf.HealthPath)
-	deadline := m.now().Add(mf.StartupDuration)
+	deadline := m.clockNow().Add(mf.StartupDuration)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -409,26 +506,20 @@ func (m *Manager) wakeSequence(ctx context.Context, mf space.Manifest) {
 				return
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
-		if err == nil {
-			resp, err := m.httpClient.Do(req)
-			if err == nil {
-				resp.Body.Close()
-				if resp.StatusCode < 500 {
-					m.mu.Lock()
-					if e, ok := m.spaces[mf.Slug]; ok && e.state == StateWaking {
-						e.state = StateRunning
-						e.message = ""
-						e.lastErr = ""
-						e.lastActivity = m.now()
-						e.wakeCancel = nil
-					}
-					m.mu.Unlock()
-					return
-				}
+		if m.readinessProbe(ctx, hostPort, mf.HealthPath) {
+			now := m.clockNow()
+			m.mu.Lock()
+			if e, ok := m.spaces[mf.Slug]; ok && e.state == StateWaking {
+				e.state = StateRunning
+				e.message = ""
+				e.lastErr = ""
+				e.lastActivity = now
+				e.wakeCancel = nil
 			}
+			m.mu.Unlock()
+			return
 		}
-		if m.now().After(deadline) {
+		if m.clockNow().After(deadline) {
 			stopCtx, cancel := context.WithTimeout(context.Background(), m.cfg.StopTimeout)
 			_ = m.runtime.StopSpace(stopCtx, mf.Slug)
 			cancel()
@@ -521,8 +612,8 @@ func (m *Manager) stopAndMark(ctx context.Context, slug, targetState, message st
 
 // ReapIdle stops any running Space with zero active streams whose idle timeout elapsed.
 func (m *Manager) ReapIdle(ctx context.Context) int {
+	now := m.clockNow()
 	m.mu.Lock()
-	now := m.now()
 	var toSleep []string
 	for slug, e := range m.spaces {
 		if e.state == StateRunning && e.activeStreams == 0 && now.Sub(e.lastActivity) > e.manifest.IdleDuration {
@@ -569,34 +660,31 @@ func (m *Manager) GamingStatus() gaming.Status {
 	return m.gaming.Status()
 }
 
-// BeginStream increments the active stream count and refreshes lastActivity.
-func (m *Manager) BeginStream(slug string) {
+// TrackStream marks an active proxied stream on slug, refreshing lastActivity
+// on entry and returning an idempotent release callback that decrements the
+// stream count and refreshes lastActivity on exit.
+func (m *Manager) TrackStream(slug string) (release func()) {
+	now := m.clockNow()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if e, ok := m.spaces[slug]; ok {
 		e.activeStreams++
-		e.lastActivity = m.now()
+		e.lastActivity = now
 	}
-}
+	m.mu.Unlock()
 
-// EndStream decrements the active stream count and refreshes lastActivity.
-func (m *Manager) EndStream(slug string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e, ok := m.spaces[slug]; ok {
-		if e.activeStreams > 0 {
-			e.activeStreams--
-		}
-		e.lastActivity = m.now()
-	}
-}
-
-// Touch refreshes lastActivity for slug.
-func (m *Manager) Touch(slug string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e, ok := m.spaces[slug]; ok {
-		e.lastActivity = m.now()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			relNow := m.clockNow()
+			m.mu.Lock()
+			if e, ok := m.spaces[slug]; ok {
+				if e.activeStreams > 0 {
+					e.activeStreams--
+				}
+				e.lastActivity = relNow
+			}
+			m.mu.Unlock()
+		})
 	}
 }
 
@@ -639,12 +727,7 @@ func (m *Manager) allocatePort(slug string) (int, error) {
 			used[e.hostPort] = true
 		}
 	}
-	for p := portRangeStart; p <= portRangeEnd; p++ {
-		if !used[p] {
-			return p, nil
-		}
-	}
-	return 0, errors.New("no free host ports in 17800-17899")
+	return m.allocatePortFn(used)
 }
 
 func (m *Manager) setMessage(slug, msg string) {

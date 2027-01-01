@@ -53,7 +53,6 @@ type ManagedContainer struct {
 type Runtime interface {
 	StartSpace(ctx context.Context, spec SpaceSpec) error
 	StopSpace(ctx context.Context, slug string) error
-	InspectState(ctx context.Context, slug string) (string, error)
 	ListManaged(ctx context.Context) ([]ManagedContainer, error)
 	ContainerLogs(ctx context.Context, slug string, tail int) (string, error)
 }
@@ -318,35 +317,6 @@ func (c *Client) removeContainer(ctx context.Context, name string, force bool) e
 		return fmt.Errorf("remove container %s failed (%d)", name, resp.StatusCode)
 	}
 	return nil
-}
-
-// InspectState returns the container state string ("running", "exited", etc.), or "" if absent.
-func (c *Client) InspectState(ctx context.Context, slug string) (string, error) {
-	name := ContainerName(slug)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/containers/"+url.PathEscape(name)+"/json", nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return "", nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("inspect %s failed (%d)", name, resp.StatusCode)
-	}
-	var out struct {
-		State struct {
-			Status string `json:"Status"`
-		} `json:"State"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	return out.State.Status, nil
 }
 
 // ListManaged lists all containers carrying homelab.spaces.managed=true.

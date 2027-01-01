@@ -7,8 +7,6 @@
   ...
 }: let
   cfg = config.homelab.services.restic-server;
-  caddyEnabled = config.homelab.services.caddy.enable or false;
-  caddyDomain = config.homelab.services.caddy.domain or "homelab.lan";
 
   pruneJobModule = lib.types.submodule {
     options = {
@@ -173,14 +171,12 @@ in {
       cfg.pruneJobs;
 
     # No Authelia SSO: Restic uses HTTP Basic Auth directly against rest-server's .htpasswd.
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyDomain}" = lib.mkIf caddyEnabled {
-      extraConfig = ''
-        tls internal
-        request_body {
-          max_size 1GB
-        }
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    homelab.services.caddy.routes.backup = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      maxBodySize = "1GB";
+      dashboard.enable = false;
+      healthCheck = null;
     };
 
     homelab.hardening.secretPaths =

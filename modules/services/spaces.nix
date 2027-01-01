@@ -7,9 +7,8 @@
   ...
 }: let
   cfg = config.homelab.services.spaces;
-  caddyEnabled = config.homelab.services.caddy.enable or false;
   caddyDomain = config.homelab.services.caddy.domain or "homelab.lan";
-  autheliaEnabled = config.homelab.services.authelia.enable or false;
+  forwardAuthEnabled = config.homelab.services.caddy.forwardAuth.enable or false;
   gamemodeEnabled = config.programs.gamemode.enable or false;
   spacesPkg = cfg.package;
 in {
@@ -207,32 +206,44 @@ in {
       end = "${spacesPkg}/bin/spaces gaming unlock --source gamemode";
     };
 
-    # Register portal apex and single-level wildcard Space subdomains in Caddy.
-    services.caddy.virtualHosts = lib.mkIf caddyEnabled {
-      "${cfg.subdomain}.${caddyDomain}" = {
-        extraConfig = ''
-          tls internal
-          ${lib.optionalString autheliaEnabled "import authelia-auth"}
-          reverse_proxy 127.0.0.1:${toString cfg.port} {
-            flush_interval -1
-          }
-        '';
+    # Register portal apex and single-level wildcard Space subdomains with Caddy ingress.
+    homelab.services.caddy.routes = {
+      spaces = {
+        inherit (cfg) subdomain;
+        upstream = "127.0.0.1:${toString cfg.port}";
+        forwardAuth.enable = true;
+        reverseProxyExtraConfig = "flush_interval -1";
+        dashboard = {
+          enable = true;
+          name = "Spaces";
+          order = 110;
+        };
+        healthCheck = {
+          group = "AI";
+          url = "http://127.0.0.1:${toString cfg.port}/healthz";
+          order = 120;
+        };
       };
 
-      "*.${cfg.subdomain}.${caddyDomain}" = {
+      spaces-wildcard = {
+        subdomain = null;
+        hostName = "*.${cfg.subdomain}.${caddyDomain}";
+        upstream = null;
+        registerLocalHost = false;
         extraConfig = ''
-          tls internal
           handle /manifest.json {
             header Content-Type "application/manifest+json; charset=utf-8"
             respond `{"name":"Homelab Space","short_name":"Space","display":"standalone"}` 200
           }
           handle {
-            ${lib.optionalString autheliaEnabled "import authelia-auth"}
+            ${lib.optionalString forwardAuthEnabled "import authelia-auth"}
             reverse_proxy 127.0.0.1:${toString cfg.port} {
               flush_interval -1
             }
           }
         '';
+        dashboard.enable = false;
+        healthCheck = null;
       };
     };
   };

@@ -90,12 +90,20 @@ in {
       readWritePaths = [cfg.dataDir];
     });
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.actual = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      dashboard = {
+        enable = true;
+        name = "Actual Budget";
+        order = 90;
+      };
+      healthCheck = {
+        group = "Finance";
+        conditions = ["[STATUS] < 400"];
+        order = 100;
+      };
     };
   };
 }

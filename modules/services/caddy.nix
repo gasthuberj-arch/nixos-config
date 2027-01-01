@@ -9,79 +9,79 @@
 with lib; let
   cfg = config.homelab.services.caddy;
 
-  myServices = [
-    {
-      name = "Immich";
-      subdomain = "immich";
-      enable = config.homelab.services.immich.enable or false;
-    }
-    {
-      name = "Authelia";
-      subdomain = "auth";
-      enable = config.homelab.services.authelia.enable or false;
-    }
-    {
-      name = "Paperless";
-      subdomain = "paperless";
-      enable = config.homelab.services.paperless.enable or false;
-    }
-    {
-      name = "Nextcloud";
-      subdomain = "nextcloud";
-      enable = config.homelab.services.nextcloud.enable or false;
-    }
-    {
-      name = "Home Assistant";
-      subdomain = "homeassistant";
-      enable = config.homelab.services.homeassistant.enable or false;
-    }
-    {
-      name = "Grafana";
-      subdomain = "grafana";
-      enable = config.homelab.services.grafana.enable or false;
-    }
-    {
-      name = "Vaultwarden";
-      subdomain = "vaultwarden";
-      enable = config.homelab.services.vaultwarden.enable or false;
-    }
-    {
-      name = "Audiobookshelf";
-      subdomain = config.homelab.services.audiobookshelf.subdomain or "audiobookshelf";
-      enable = config.homelab.services.audiobookshelf.enable or false;
-    }
-    {
-      name = "Actual Budget";
-      subdomain = config.homelab.services.actual.subdomain or "actual";
-      enable = config.homelab.services.actual.enable or false;
-    }
-    {
-      name = "Status";
-      subdomain = config.homelab.services.gatus.subdomain or "status";
-      enable = config.homelab.services.gatus.enable or false;
-    }
-    {
-      name = "Spaces";
-      subdomain = config.homelab.services.spaces.subdomain or "spaces";
-      enable = config.homelab.services.spaces.enable or false;
-    }
-  ];
+  routeList = attrValues cfg.routes;
+  routeHostNames = map (r: r.hostName) routeList;
+  reservedHostNames = [cfg.domain "https://:443" "http://:80"];
 
-  enabledServices = builtins.filter (s: s.enable) myServices;
+  copyHeadersDirective = concatStringsSep " " cfg.forwardAuth.copyHeaders;
+
+  renderForwardAuth = route:
+    if !(route.forwardAuth.enable && cfg.forwardAuth.enable)
+    then ""
+    else if route.forwardAuth.bypassPaths == []
+    then "import authelia-auth"
+    else
+      concatStringsSep "\n" (
+        ["@needsAuth {"]
+        ++ map (p: "  not path ${p}") route.forwardAuth.bypassPaths
+        ++ [
+          "}"
+          "forward_auth @needsAuth ${cfg.forwardAuth.address} {"
+          "  uri ${cfg.forwardAuth.verifyUri}"
+        ]
+        ++ optional (cfg.forwardAuth.copyHeaders != []) "  copy_headers ${copyHeadersDirective}"
+        ++ ["}"]
+      );
+
+  renderReverseProxy = route:
+    if route.upstream == null
+    then ""
+    else if route.reverseProxyExtraConfig == ""
+    then "reverse_proxy ${route.upstream}"
+    else
+      concatStringsSep "\n" [
+        "reverse_proxy ${route.upstream} {"
+        (removeSuffix "\n" route.reverseProxyExtraConfig)
+        "}"
+      ];
+
+  renderRouteConfig = route:
+    concatStringsSep "\n" (filter (s: s != "") [
+      "tls ${route.tls}"
+      (optionalString (route.maxBodySize != null) "request_body {\n  max_size ${route.maxBodySize}\n}")
+      (renderForwardAuth route)
+      (renderReverseProxy route)
+      (removeSuffix "\n" route.extraConfig)
+    ]);
+
+  routeVirtualHosts = listToAttrs (map (route:
+    nameValuePair route.hostName {
+      extraConfig = renderRouteConfig route;
+    })
+  routeList);
+
+  dashboardRoutes =
+    sort (
+      a: b:
+        if a.dashboard.order != b.dashboard.order
+        then a.dashboard.order < b.dashboard.order
+        else a.dashboard.name < b.dashboard.name
+    )
+    (filter (r: r.dashboard.enable) routeList);
 
   serviceListHtml =
     lib.strings.concatMapStrings (s: ''
-      <li class="service-item" data-url="https://${s.subdomain}.${cfg.domain}">
-        <a href="https://${s.subdomain}.${cfg.domain}">
+      <li class="service-item" data-url="https://${s.hostName}">
+        <a href="https://${s.hostName}">
           <div class="status-indicator pending"></div>
           <div class="info">
-              <span class="name">${s.name}</span>
-              <span class="url">https://${s.subdomain}.${cfg.domain}</span>
+              <span class="name">${s.dashboard.name}</span>
+              <span class="url">https://${s.hostName}</span>
           </div>
         </a>
       </li>
     '')
-    enabledServices;
+    dashboardRoutes;
 
   dashboardPkg = pkgs.writeTextDir "index.html" ''
     <!DOCTYPE html>
@@ -159,10 +159,203 @@ in {
       description = "Email for Let's Encrypt certificates";
     };
 
+    forwardAuth = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Enable shared forward-auth snippet for Caddy routes.";
+      };
+
+      address = mkOption {
+        type = types.str;
+        default = "";
+        description = "Loopback or upstream address of the forward-auth verification service (host:port).";
+      };
+
+      verifyUri = mkOption {
+        type = types.str;
+        default = "";
+        description = "URI queried on the forward-auth service to verify requests.";
+      };
+
+      copyHeaders = mkOption {
+        type = types.listOf types.str;
+        default = ["Remote-User" "Remote-Groups" "Remote-Name" "Remote-Email"];
+        description = "Response headers copied from the forward-auth service to the upstream.";
+      };
+    };
+
+    routes = mkOption {
+      type = types.attrsOf (types.submodule ({
+        name,
+        config,
+        ...
+      }: let
+        routeConfig = config;
+      in {
+        options = {
+          subdomain = mkOption {
+            type = types.nullOr types.str;
+            default = name;
+            description = "Subdomain prefix under homelab.services.caddy.domain (null when hostName is set explicitly).";
+          };
+
+          hostName = mkOption {
+            type = types.str;
+            default =
+              if routeConfig.subdomain != null
+              then "${routeConfig.subdomain}.${cfg.domain}"
+              else "";
+            description = "Full virtual host name registered in Caddy.";
+          };
+
+          tls = mkOption {
+            type = types.str;
+            default = "internal";
+            description = "Arguments passed to Caddy's tls directive for this route.";
+          };
+
+          upstream = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Upstream address passed to reverse_proxy (null for non-proxied routes).";
+          };
+
+          maxBodySize = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional Caddy request_body max_size limit (for example 50GB).";
+          };
+
+          reverseProxyExtraConfig = mkOption {
+            type = types.lines;
+            default = "";
+            description = "Extra directives placed inside the reverse_proxy block.";
+          };
+
+          extraConfig = mkOption {
+            type = types.lines;
+            default = "";
+            description = "Additional Caddy site block directives appended to the route.";
+          };
+
+          forwardAuth = {
+            enable = mkOption {
+              type = types.bool;
+              default = false;
+              description = "Require shared forward authentication for this route when caddy.forwardAuth.enable is true.";
+            };
+
+            bypassPaths = mkOption {
+              type = types.listOf types.str;
+              default = [];
+              description = "Request paths exempt from forward authentication on this route.";
+            };
+          };
+
+          registerLocalHost = mkOption {
+            type = types.bool;
+            default = !(lib.hasPrefix "*." routeConfig.hostName);
+            description = "Add hostName to networking.hosts.\"127.0.0.1\".";
+          };
+
+          dashboard = {
+            enable = mkOption {
+              type = types.bool;
+              default = false;
+              description = "Show this route on the Caddy landing dashboard.";
+            };
+
+            name = mkOption {
+              type = types.str;
+              default = name;
+              description = "Display name shown on the Caddy landing dashboard.";
+            };
+
+            order = mkOption {
+              type = types.int;
+              default = 100;
+              description = "Sort order for this route on the Caddy landing dashboard.";
+            };
+          };
+
+          healthCheck = mkOption {
+            type = types.nullOr (types.submodule {
+              options = {
+                name = mkOption {
+                  type = types.str;
+                  default = routeConfig.dashboard.name;
+                  description = "Display name for the generated health check endpoint.";
+                };
+
+                group = mkOption {
+                  type = types.str;
+                  description = "Health check dashboard group.";
+                };
+
+                path = mkOption {
+                  type = types.str;
+                  default = "";
+                  description = "HTTP path appended to https://<hostName> when url is null.";
+                };
+
+                url = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Explicit probe URL overriding https://<hostName><path>.";
+                };
+
+                interval = mkOption {
+                  type = types.str;
+                  default = "1m";
+                  description = "Probe interval.";
+                };
+
+                conditions = mkOption {
+                  type = types.listOf types.str;
+                  default = ["[STATUS] == 200"];
+                  description = "Probe conditions.";
+                };
+
+                order = mkOption {
+                  type = types.int;
+                  default = 100;
+                  description = "Sort order for the generated health check endpoint.";
+                };
+              };
+            });
+            default = null;
+            description = "Optional health check metadata consumed by monitoring services such as Gatus.";
+          };
+        };
+      }));
+      default = {};
+      description = "Declarative Caddy virtual host routes registered by sibling modules.";
+    };
+
     hardening = mkHardeningOptions {service = "Caddy";};
   };
 
   config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = all (h: h != "") routeHostNames;
+        message = "Every homelab.services.caddy.routes entry must set hostName when subdomain is null.";
+      }
+      {
+        assertion = length routeHostNames == length (unique routeHostNames);
+        message = "Duplicate hostName values detected in homelab.services.caddy.routes.";
+      }
+      {
+        assertion = all (h: !(elem h reservedHostNames)) routeHostNames;
+        message = "A homelab.services.caddy.routes entry collides with a reserved Caddy virtual host (${concatStringsSep ", " reservedHostNames}).";
+      }
+      {
+        assertion = (!cfg.forwardAuth.enable) || (cfg.forwardAuth.address != "" && cfg.forwardAuth.verifyUri != "");
+        message = "homelab.services.caddy.forwardAuth.address and verifyUri must be non-empty when forwardAuth.enable is true.";
+      }
+    ];
+
     services.caddy = {
       enable = true;
 
@@ -198,53 +391,60 @@ in {
         ''}
       '';
 
-      extraConfig = optionalString (config.homelab.services.authelia.enable or false) ''
+      extraConfig = optionalString cfg.forwardAuth.enable ''
         (authelia-auth) {
-          forward_auth 127.0.0.1:${toString config.homelab.services.authelia.port} {
-            uri /api/verify?rd=https://auth.${cfg.domain}/
-            copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
+          forward_auth ${cfg.forwardAuth.address} {
+            uri ${cfg.forwardAuth.verifyUri}
+            ${optionalString (cfg.forwardAuth.copyHeaders != []) "copy_headers ${copyHeadersDirective}"}
           }
         }
       '';
 
-      virtualHosts = {
-        # Landing page dashboard
-        "${cfg.domain}" = {
-          extraConfig = ''
-            tls internal
-            handle /root.crt {
-              root * /var/lib/caddy/data/pki/authorities/local
+      virtualHosts =
+        {
+          # Landing page dashboard
+          "${cfg.domain}" = {
+            extraConfig = ''
+              tls internal
+              handle /root.crt {
+                root * /var/lib/caddy/data/pki/authorities/local
+                file_server
+              }
+              root * ${dashboardPkg}
               file_server
-            }
-            root * ${dashboardPkg}
-            file_server
-          '';
-        };
+            '';
+          };
 
-        "https://:443" = {
-          extraConfig = ''
-            tls internal
-            handle /root.crt {
-              root * /var/lib/caddy/data/pki/authorities/local
+          "https://:443" = {
+            extraConfig = ''
+              tls internal
+              handle /root.crt {
+                root * /var/lib/caddy/data/pki/authorities/local
+                file_server
+              }
+              root * ${dashboardPkg}
               file_server
-            }
-            root * ${dashboardPkg}
-            file_server
-          '';
-        };
+            '';
+          };
 
-        "http://:80" = {
-          extraConfig = ''
-            handle /root.crt {
-              root * /var/lib/caddy/data/pki/authorities/local
+          "http://:80" = {
+            extraConfig = ''
+              handle /root.crt {
+                root * /var/lib/caddy/data/pki/authorities/local
+                file_server
+              }
+              root * ${dashboardPkg}
               file_server
-            }
-            root * ${dashboardPkg}
-            file_server
-          '';
-        };
-      };
+            '';
+          };
+        }
+        // routeVirtualHosts;
     };
+
+    # Populate loopback host entries from registered routes
+    networking.hosts."127.0.0.1" =
+      [cfg.domain]
+      ++ lib.unique (map (r: r.hostName) (filter (r: r.registerLocalHost) routeList));
 
     # Open firewall ports
     networking.firewall.allowedTCPPorts = [80 443];

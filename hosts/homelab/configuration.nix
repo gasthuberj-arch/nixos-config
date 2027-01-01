@@ -112,25 +112,6 @@
   # --- Networking & Host Identification ---
   networking.hostName = "homelab";
   networking.networkmanager.enable = true;
-  networking.hosts = {
-    "127.0.0.1" = [
-      "homelab.lan"
-      "auth.homelab.lan"
-      "immich.homelab.lan"
-      "paperless.homelab.lan"
-      "nextcloud.homelab.lan"
-      "homeassistant.homelab.lan"
-      "grafana.homelab.lan"
-      "vaultwarden.homelab.lan"
-      "audiobookshelf.homelab.lan"
-      "actual.homelab.lan"
-      "headscale.homelab.lan"
-      "status.homelab.lan"
-      "backup.homelab.lan"
-      "imap.homelab.lan"
-      "spaces.homelab.lan"
-    ];
-  };
 
   # --- Declarative Homelab Application Services ---
   homelab.services = {

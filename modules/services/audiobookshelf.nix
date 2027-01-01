@@ -7,7 +7,6 @@
 }:
 with lib; let
   cfg = config.homelab.services.audiobookshelf;
-  caddyCfg = config.homelab.services.caddy;
   stateDir = "/var/lib/${cfg.dataDir}";
 in {
   options.homelab.services.audiobookshelf = {
@@ -65,12 +64,20 @@ in {
       readWritePaths = [stateDir] ++ cfg.mediaDirs;
     });
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.audiobookshelf = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      dashboard = {
+        enable = true;
+        name = "Audiobookshelf";
+        order = 80;
+      };
+      healthCheck = {
+        group = "Media";
+        path = "/healthcheck";
+        order = 90;
+      };
     };
   };
 }

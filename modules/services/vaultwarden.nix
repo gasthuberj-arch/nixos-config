@@ -135,14 +135,23 @@ in {
       readWritePaths = [cfg.dataDir (builtins.dirOf (toString cfg.environmentFile))];
     });
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        reverse_proxy 127.0.0.1:${toString cfg.port} {
-          header_down Cross-Origin-Resource-Policy "same-site"
-        }
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.vaultwarden = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      reverseProxyExtraConfig = ''
+        header_down Cross-Origin-Resource-Policy "same-site"
       '';
+      dashboard = {
+        enable = true;
+        name = "Vaultwarden";
+        order = 70;
+      };
+      healthCheck = {
+        group = "Security";
+        path = "/alive";
+        order = 30;
+      };
     };
   };
 }

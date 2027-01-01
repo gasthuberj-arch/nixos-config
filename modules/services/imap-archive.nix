@@ -333,11 +333,18 @@ in {
     };
 
     # Minimal virtual host so Caddy issues and renews the internal LAN certificate.
-    services.caddy.virtualHosts.${lanFqdn} = lib.mkIf caddyEnabled {
-      extraConfig = ''
-        tls internal
-        respond 404
-      '';
+    homelab.services.caddy.routes.imap = {
+      subdomain = cfg.lanSubdomain;
+      upstream = null;
+      extraConfig = "respond 404";
+      dashboard.enable = false;
+      healthCheck = {
+        name = "IMAP Archive";
+        group = "Productivity";
+        url = "tls://${cfg.lanSubdomain}.${caddyDomain}:993";
+        conditions = ["[CONNECTED] == true"];
+        order = 110;
+      };
     };
 
     # Non-recursive rules only (never walk /backups or large Maildir trees at boot).

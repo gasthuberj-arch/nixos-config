@@ -8,19 +8,27 @@
 with lib; let
   cfg = config.homelab.services.gatus;
   caddyCfg = config.homelab.services.caddy;
+  caddyEnabled = caddyCfg.enable or false;
 
-  # Build default endpoints based on which homelab services are enabled
-  defaultEndpoints =
-    optionals (config.homelab.services.authelia.enable or false) [
-      {
-        name = "Authelia";
-        group = "Core";
-        url = "https://auth.${caddyCfg.domain}/api/health";
-        interval = "30s";
-        conditions = ["[STATUS] == 200"];
-      }
-    ]
-    ++ optionals (caddyCfg.enable or false) [
+  routeHealthChecks =
+    sort (
+      a: b:
+        if a.order != b.order
+        then a.order < b.order
+        else a.name < b.name
+    )
+    (map (r: {
+        inherit (r.healthCheck) name group interval conditions order;
+        url =
+          if r.healthCheck.url != null
+          then r.healthCheck.url
+          else "https://${r.hostName}${r.healthCheck.path}";
+      })
+      (filter (r: r.healthCheck != null) (attrValues (caddyCfg.routes or {}))));
+
+  # Build default endpoints from Caddy-registered routes
+  defaultEndpoints = optionals caddyEnabled (
+    [
       {
         name = "Homepage";
         group = "Core";
@@ -29,96 +37,8 @@ with lib; let
         conditions = ["[STATUS] == 200"];
       }
     ]
-    ++ optionals (config.homelab.services.vaultwarden.enable or false) [
-      {
-        name = "Vaultwarden";
-        group = "Security";
-        url = "https://vaultwarden.${caddyCfg.domain}/alive";
-        interval = "1m";
-        conditions = ["[STATUS] == 200"];
-      }
-    ]
-    ++ optionals (config.homelab.services.grafana.enable or false) [
-      {
-        name = "Grafana";
-        group = "Observability";
-        url = "https://grafana.${caddyCfg.domain}/api/health";
-        interval = "1m";
-        conditions = ["[STATUS] == 200"];
-      }
-    ]
-    ++ optionals (config.homelab.services.immich.enable or false) [
-      {
-        name = "Immich";
-        group = "Media";
-        url = "https://immich.${caddyCfg.domain}/api/server/ping";
-        interval = "1m";
-        conditions = ["[STATUS] == 200"];
-      }
-    ]
-    ++ optionals (config.homelab.services.paperless.enable or false) [
-      {
-        name = "Paperless-ngx";
-        group = "Productivity";
-        url = "https://paperless.${caddyCfg.domain}";
-        interval = "1m";
-        conditions = ["[STATUS] < 400"];
-      }
-    ]
-    ++ optionals (config.homelab.services.nextcloud.enable or false) [
-      {
-        name = "Nextcloud";
-        group = "Productivity";
-        url = "https://nextcloud.${caddyCfg.domain}/status.php";
-        interval = "1m";
-        conditions = ["[STATUS] == 200"];
-      }
-    ]
-    ++ optionals (config.homelab.services.homeassistant.enable or false) [
-      {
-        name = "Home Assistant";
-        group = "Automation";
-        url = "https://homeassistant.${caddyCfg.domain}";
-        interval = "1m";
-        conditions = ["[STATUS] == any(200, 302, 401)"];
-      }
-    ]
-    ++ optionals (config.homelab.services.audiobookshelf.enable or false) [
-      {
-        name = "Audiobookshelf";
-        group = "Media";
-        url = "https://${config.homelab.services.audiobookshelf.subdomain}.${caddyCfg.domain}/healthcheck";
-        interval = "1m";
-        conditions = ["[STATUS] == 200"];
-      }
-    ]
-    ++ optionals (config.homelab.services.actual.enable or false) [
-      {
-        name = "Actual Budget";
-        group = "Finance";
-        url = "https://${config.homelab.services.actual.subdomain}.${caddyCfg.domain}";
-        interval = "1m";
-        conditions = ["[STATUS] < 400"];
-      }
-    ]
-    ++ optionals (config.homelab.services.imap-archive.enable or false) [
-      {
-        name = "IMAP Archive";
-        group = "Productivity";
-        url = "tls://${config.homelab.services.imap-archive.lanSubdomain}.${caddyCfg.domain}:993";
-        interval = "1m";
-        conditions = ["[CONNECTED] == true"];
-      }
-    ]
-    ++ optionals (config.homelab.services.spaces.enable or false) [
-      {
-        name = "Spaces";
-        group = "AI";
-        url = "http://127.0.0.1:${toString config.homelab.services.spaces.port}/healthz";
-        interval = "1m";
-        conditions = ["[STATUS] == 200"];
-      }
-    ];
+    ++ map (e: removeAttrs e ["order"]) routeHealthChecks
+  );
 in {
   options.homelab.services.gatus = {
     enable = mkEnableOption "Gatus declarative service health dashboard";
@@ -214,23 +134,24 @@ in {
       "Z /var/lib/gatus 0750 gatus gatus -"
     ];
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        ${optionalString cfg.sso.enable ''
-          @needsAuth {
-            not path /api/v1/endpoints/*/badge/*
-            not path /assets/*
-            not path /favicon.ico
-          }
-          forward_auth @needsAuth 127.0.0.1:${toString config.homelab.services.authelia.port} {
-            uri /api/verify?rd=https://auth.${caddyCfg.domain}/
-            copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
-          }
-        ''}
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.status = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      forwardAuth = {
+        enable = cfg.sso.enable;
+        bypassPaths = [
+          "/api/v1/endpoints/*/badge/*"
+          "/assets/*"
+          "/favicon.ico"
+        ];
+      };
+      dashboard = {
+        enable = true;
+        name = "Status";
+        order = 100;
+      };
+      healthCheck = null;
     };
   };
 }

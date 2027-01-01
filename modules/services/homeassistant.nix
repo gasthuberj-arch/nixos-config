@@ -8,7 +8,6 @@
 }:
 with lib; let
   cfg = config.homelab.services.homeassistant;
-  caddyCfg = config.homelab.services.caddy;
 in {
   options.homelab.services.homeassistant = {
     enable = mkEnableOption "Home Assistant home automation service";
@@ -185,22 +184,24 @@ in {
     # Open firewall if requested
     networking.firewall.allowedTCPPorts = mkIf cfg.openFirewall [cfg.port];
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        ${optionalString cfg.sso.enable ''
-          @needsAuth {
-            not path /api/*
-            not path /auth/token
-          }
-          forward_auth @needsAuth 127.0.0.1:${toString config.homelab.services.authelia.port} {
-            uri /api/verify?rd=https://auth.${caddyCfg.domain}/
-            copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
-          }
-        ''}
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.homeassistant = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      forwardAuth = {
+        enable = cfg.sso.enable;
+        bypassPaths = ["/api/*" "/auth/token"];
+      };
+      dashboard = {
+        enable = true;
+        name = "Home Assistant";
+        order = 50;
+      };
+      healthCheck = {
+        group = "Automation";
+        conditions = ["[STATUS] == any(200, 302, 401)"];
+        order = 80;
+      };
     };
   };
 }

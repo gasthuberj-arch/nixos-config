@@ -191,12 +191,21 @@ in {
     systemd.services.paperless-scheduler.serviceConfig = mkIf cfg.hardening.enable paperlessHardening;
     systemd.services.paperless-task-queue.serviceConfig = mkIf cfg.hardening.enable paperlessHardening;
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.paperless = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      dashboard = {
+        enable = true;
+        name = "Paperless";
+        order = 30;
+      };
+      healthCheck = {
+        name = "Paperless-ngx";
+        group = "Productivity";
+        conditions = ["[STATUS] < 400"];
+        order = 60;
+      };
     };
   };
 }

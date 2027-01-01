@@ -475,12 +475,30 @@ in {
       readWritePaths = ["/var/lib/authelia-main" (builtins.dirOf (toString cfg.secrets.jwtSecretFile))];
     });
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."auth.${cfg.domain}" = mkIf config.homelab.services.caddy.enable {
-      extraConfig = ''
-        tls internal
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register forward-auth provider and route with Caddy ingress
+    homelab.services.caddy = {
+      forwardAuth = {
+        enable = true;
+        address = "127.0.0.1:${toString cfg.port}";
+        verifyUri = "/api/verify?rd=https://auth.${cfg.domain}/";
+      };
+
+      routes.authelia = {
+        subdomain = null;
+        hostName = "auth.${cfg.domain}";
+        upstream = "127.0.0.1:${toString cfg.port}";
+        dashboard = {
+          enable = true;
+          name = "Authelia";
+          order = 20;
+        };
+        healthCheck = {
+          group = "Core";
+          path = "/api/health";
+          interval = "30s";
+          order = 10;
+        };
+      };
     };
 
     # Make authelia available in system packages for password hashing

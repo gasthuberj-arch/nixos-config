@@ -152,19 +152,26 @@ in {
       readWritePaths = ["/var/lib/immich"];
     });
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${caddyCfg.domain}" = mkIf caddyCfg.enable {
-      extraConfig = ''
-        tls internal
-        request_body {
-          max_size 50GB
-        }
-        reverse_proxy 127.0.0.1:${toString cfg.port} {
-          transport http {
-            response_header_timeout 600s
-          }
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.immich = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      maxBodySize = "50GB";
+      reverseProxyExtraConfig = ''
+        transport http {
+          response_header_timeout 600s
         }
       '';
+      dashboard = {
+        enable = true;
+        name = "Immich";
+        order = 10;
+      };
+      healthCheck = {
+        group = "Media";
+        path = "/api/server/ping";
+        order = 50;
+      };
     };
   };
 }

@@ -226,17 +226,27 @@ in {
         readWritePaths = [cfg.dataDir (builtins.dirOf (toString cfg.adminPasswordFile))];
       });
 
-      # Self-register in Caddy reverse proxy
-      services.caddy.virtualHosts."${cfg.hostName}" = mkIf config.homelab.services.caddy.enable {
-        extraConfig = ''
-          tls internal
-          reverse_proxy 127.0.0.1:8080 {
-            header_up Host {host}
-            header_up X-Real-IP {remote_host}
-            header_up X-Forwarded-For {remote_host}
-            header_up X-Forwarded-Proto {scheme}
-          }
+      # Register route with Caddy ingress
+      homelab.services.caddy.routes.nextcloud = {
+        subdomain = null;
+        inherit (cfg) hostName;
+        upstream = "127.0.0.1:8080";
+        reverseProxyExtraConfig = ''
+          header_up Host {host}
+          header_up X-Real-IP {remote_host}
+          header_up X-Forwarded-For {remote_host}
+          header_up X-Forwarded-Proto {scheme}
         '';
+        dashboard = {
+          enable = true;
+          name = "Nextcloud";
+          order = 40;
+        };
+        healthCheck = {
+          group = "Productivity";
+          path = "/status.php";
+          order = 70;
+        };
       };
     })
 

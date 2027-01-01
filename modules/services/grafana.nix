@@ -597,12 +597,20 @@ in {
       allowJit = true;
     });
 
-    # Self-register in Caddy reverse proxy
-    services.caddy.virtualHosts."${cfg.subdomain}.${config.homelab.services.caddy.domain}" = mkIf config.homelab.services.caddy.enable {
-      extraConfig = ''
-        tls internal
-        reverse_proxy 127.0.0.1:${toString cfg.port}
-      '';
+    # Register route with Caddy ingress
+    homelab.services.caddy.routes.grafana = {
+      inherit (cfg) subdomain;
+      upstream = "127.0.0.1:${toString cfg.port}";
+      dashboard = {
+        enable = true;
+        name = "Grafana";
+        order = 60;
+      };
+      healthCheck = {
+        group = "Observability";
+        path = "/api/health";
+        order = 40;
+      };
     };
 
     # System packages for debugging

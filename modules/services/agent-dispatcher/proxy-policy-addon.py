@@ -346,10 +346,30 @@ class PolicyEngine:
         self.resolver = resolver
         self._lock = threading.Lock()
         self._bucket_bytes_by_slot: dict[int, tuple[str | None, dict[str, int]]] = {}
+        self._sni_by_client: dict[str, str] = {}
+        self._pinned_ip_by_client: dict[tuple[str, str], str] = {}
 
     def reset_slot(self, slot: int) -> None:
         with self._lock:
             self._bucket_bytes_by_slot.pop(slot, None)
+
+    def release_client(self, client_id: str) -> None:
+        with self._lock:
+            self._sni_by_client.pop(client_id, None)
+            stale_keys = [k for k in self._pinned_ip_by_client if k[0] == client_id]
+            for key in stale_keys:
+                self._pinned_ip_by_client.pop(key, None)
+
+    def get_client_sni(self, client_id: str) -> str | None:
+        with self._lock:
+            return self._sni_by_client.get(client_id)
+
+    def record_pinned_ip(self, client_id: str, host: str, ip: str) -> None:
+        norm = normalize_host(host)
+        if not norm or not ip:
+            return
+        with self._lock:
+            self._pinned_ip_by_client[(client_id, norm)] = ip
 
     def _slot_buckets(self, slot: int, run_id: str | None) -> dict[str, int]:
         existing = self._bucket_bytes_by_slot.get(slot)
@@ -399,12 +419,63 @@ class PolicyEngine:
             return self._reject("ssrf_non_public_ip", err)
         return Decision(True, DecisionAction.ALLOW, resolved_ip=resolved_ip)
 
-    def check_connect(self, host: str, port: int) -> Decision:
+    def check_connect(self, host: str, port: int, *, client_id: str | None = None) -> Decision:
         del port
-        return self._check_host_and_resolve(host, label="CONNECT")
+        decision = self._check_host_and_resolve(host, label="CONNECT")
+        if client_id and decision.allowed and decision.resolved_ip:
+            self.record_pinned_ip(client_id, host, decision.resolved_ip)
+        return decision
 
-    def check_sni(self, sni: str) -> Decision:
-        return self._check_host_and_resolve(sni, label="TLS SNI")
+    def check_sni(self, sni: str, *, client_id: str | None = None) -> Decision:
+        if client_id and sni:
+            with self._lock:
+                self._sni_by_client[client_id] = sni
+        decision = self._check_host_and_resolve(sni, label="TLS SNI")
+        if client_id and decision.allowed and decision.resolved_ip:
+            self.record_pinned_ip(client_id, sni, decision.resolved_ip)
+        return decision
+
+    def check_tls_handshake_failure(self, client_id: str | None) -> tuple[str, Decision]:
+        sni = (self.get_client_sni(client_id) if client_id else None) or ""
+        detail = f"Client TLS handshake failed against proxy CA for {sni or 'unknown'}"
+        should_kill = self.kill_on_tls_pinning and self.enforce_mode is EnforceMode.KILL
+        action = DecisionAction.KILL if should_kill else DecisionAction.MONITOR_ALERT
+        return sni, Decision(False, action, rule="tls_pinning_or_handshake_fail", detail=detail)
+
+    def resolve_server_connect(
+        self,
+        client_id: str | None,
+        host: str,
+        port: int,
+    ) -> Decision:
+        del port
+        if is_ip_literal(host):
+            if not is_public_ipv4(host):
+                return self._reject(
+                    "ssrf_non_public_ip",
+                    f"SSRF blocked: non-public upstream IP {host}",
+                )
+            return Decision(True, DecisionAction.ALLOW, resolved_ip=host)
+
+        norm = normalize_host(host)
+        if client_id and norm:
+            with self._lock:
+                pinned_ip = self._pinned_ip_by_client.get((client_id, norm))
+            if pinned_ip and is_public_ipv4(pinned_ip):
+                return Decision(True, DecisionAction.ALLOW, resolved_ip=pinned_ip)
+
+        ok, resolved_ip, err = validate_and_resolve_ipv4(host, self.resolver)
+        if not ok or not resolved_ip:
+            return self._reject("ssrf_non_public_ip", err)
+        if client_id and norm:
+            self.record_pinned_ip(client_id, norm, resolved_ip)
+        return Decision(True, DecisionAction.ALLOW, resolved_ip=resolved_ip)
+
+    def check_raw_tcp(self) -> Decision:
+        return self._reject(
+            "raw_tcp_blocked",
+            "Raw non-HTTP TCP stream rejected by agent-proxy",
+        )
 
     def _is_github_pinned_path(self, host: str, path: str, secrets: dict[str, Any]) -> bool:
         clean_path = _strip_query(path)
@@ -658,8 +729,6 @@ class AgentPolicyAddon:
             str(config.get("secrets_dir", "/run/agent-dispatcher/proxy-secrets"))
         )
         self.slots = slots or SlotRegistry.from_file(str(config.get("slots_json", "")))
-        self._sni_by_client: dict[str, str] = {}
-        self._pinned_ip_by_client: dict[tuple[str, str], str] = {}
         self._active_flows_by_ip: dict[str, set[Any]] = {}
         self._flows_lock = threading.Lock()
 
@@ -722,27 +791,11 @@ class AgentPolicyAddon:
             if decision.action is DecisionAction.KILL
             else ("block" if decision.action is DecisionAction.BLOCK else "monitor")
         )
-        base_payload: dict[str, Any] = {
-            "source": "proxy",
-            "rule": decision.rule,
-            "slot": slot,
-            "src_ip": src_ip,
-            "dst_host": host,
-            "host": host,
-            "dst_ip": dst_ip,
-            "dst_port": dst_port,
-            "http_method": http_method,
-            "http_uri": http_uri,
-            "http_headers": http_headers or {},
-            "detail": decision.detail,
-        }
-        self.killswitch.send({**base_payload, "type": "event", "action": action_label})
-
-        if decision.action is DecisionAction.MONITOR_ALERT:
-            return True
-
-        if flow is not None:
-            if decision.action is DecisionAction.KILL:
+        is_kill = decision.action is DecisionAction.KILL
+        if is_kill:
+            self._kill_all_flows_for_ip(src_ip)
+        if flow is not None and decision.action is not DecisionAction.MONITOR_ALERT:
+            if is_kill:
                 flow.kill()
             elif HAS_MITMPROXY and hasattr(flow, "response"):
                 flow.response = http.Response.make(
@@ -755,11 +808,24 @@ class AgentPolicyAddon:
             else:
                 flow.kill()
 
-        if decision.action is DecisionAction.KILL:
-            self._kill_all_flows_for_ip(src_ip)
-            self.killswitch.send({**base_payload, "type": "kill"})
-
-        return False
+        self.killswitch.report_violation(
+            source="proxy",
+            rule=decision.rule,
+            action=action_label,
+            slot=slot,
+            src_ip=src_ip,
+            host=host,
+            detail=decision.detail,
+            trigger_kill=is_kill,
+            extra={
+                "dst_ip": dst_ip,
+                "dst_port": dst_port,
+                "http_method": http_method,
+                "http_uri": http_uri,
+                "http_headers": http_headers or {},
+            },
+        )
+        return decision.action is DecisionAction.MONITOR_ALERT
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
         src_ip = _extract_client_ip(flow.client_conn)
@@ -767,11 +833,9 @@ class AgentPolicyAddon:
         self._register_flow(src_ip, flow)
         host = flow.request.host
         port = int(flow.request.port)
-        decision = self.engine.check_connect(host, port)
+        decision = self.engine.check_connect(host, port, client_id=flow.client_conn.id)
         if decision.allowed and decision.resolved_ip:
-            norm = normalize_host(host)
             flow.metadata["pinned_ip"] = decision.resolved_ip
-            self._pinned_ip_by_client[(flow.client_conn.id, norm)] = decision.resolved_ip
         self._emit_and_enforce(
             decision,
             host=host,
@@ -790,12 +854,8 @@ class AgentPolicyAddon:
             return
         src_ip = _extract_client_ip(data.context.client)
         slot = self._slot_for_ip(src_ip)
-        self._sni_by_client[data.context.client.id] = sni
-        decision = self.engine.check_sni(sni)
+        decision = self.engine.check_sni(sni, client_id=data.context.client.id)
         if decision.allowed and decision.resolved_ip:
-            self._pinned_ip_by_client[(data.context.client.id, normalize_host(sni))] = (
-                decision.resolved_ip
-            )
             return
         if decision.action in (DecisionAction.BLOCK, DecisionAction.KILL):
             data.ignore_connection = True
@@ -810,35 +870,13 @@ class AgentPolicyAddon:
     def tls_failed_client(self, data: tls.TlsData) -> None:
         src_ip = _extract_client_ip(data.context.client)
         slot = self._slot_for_ip(src_ip)
-        sni = self._sni_by_client.get(data.context.client.id) or ""
-        detail = f"Client TLS handshake failed against proxy CA for {sni or 'unknown'}"
-        self.killswitch.send(
-            {
-                "type": "event",
-                "source": "proxy",
-                "rule": "tls_pinning_or_handshake_fail",
-                "action": "kill" if self.engine.kill_on_tls_pinning else "monitor",
-                "slot": slot,
-                "src_ip": src_ip,
-                "dst_host": sni,
-                "host": sni,
-                "detail": detail,
-            }
+        sni, decision = self.engine.check_tls_handshake_failure(data.context.client.id)
+        self._emit_and_enforce(
+            decision,
+            host=sni,
+            src_ip=src_ip,
+            slot=slot,
         )
-        if self.engine.kill_on_tls_pinning and self.engine.enforce_mode is EnforceMode.KILL:
-            self._kill_all_flows_for_ip(src_ip)
-            self.killswitch.send(
-                {
-                    "type": "kill",
-                    "source": "proxy",
-                    "rule": "tls_pinning_or_handshake_fail",
-                    "slot": slot,
-                    "src_ip": src_ip,
-                    "dst_host": sni,
-                    "host": sni,
-                    "detail": detail,
-                }
-            )
 
     def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
         addr = data.server.address
@@ -848,46 +886,28 @@ class AgentPolicyAddon:
         src_ip = _extract_client_ip(data.client)
         slot = self._slot_for_ip(src_ip)
 
-        if is_ip_literal(host):
-            if not is_public_ipv4(host):
-                err = f"SSRF blocked: non-public upstream IP {host}"
-                data.server.error = err
-                decision = self.engine._reject("ssrf_non_public_ip", err)
-                self._emit_and_enforce(
-                    decision,
-                    host=host,
-                    src_ip=src_ip,
-                    slot=slot,
-                    dst_ip=host,
-                    dst_port=port,
-                )
-            return
-
-        norm = normalize_host(host)
-        pinned_ip = self._pinned_ip_by_client.get((data.client.id, norm))
-        if pinned_ip and is_public_ipv4(pinned_ip):
-            if not data.server.sni:
-                data.server.sni = host
-            data.server.address = (pinned_ip, port)
-            return
-
-        ok, resolved_ip, err = validate_and_resolve_ipv4(host, self.engine.resolver)
-        if not ok or not resolved_ip:
-            data.server.error = err
-            decision = self.engine._reject("ssrf_non_public_ip", err)
+        decision = self.engine.resolve_server_connect(data.client.id, host, port)
+        if not decision.allowed:
+            data.server.error = decision.detail
             self._emit_and_enforce(
                 decision,
                 host=host,
                 src_ip=src_ip,
                 slot=slot,
+                dst_ip=host if is_ip_literal(host) else "",
                 dst_port=port,
             )
             return
 
-        self._pinned_ip_by_client[(data.client.id, norm)] = resolved_ip
-        if not data.server.sni:
-            data.server.sni = host
-        data.server.address = (resolved_ip, port)
+        if not is_ip_literal(host) and decision.resolved_ip:
+            if not data.server.sni:
+                data.server.sni = host
+            data.server.address = (decision.resolved_ip, port)
+
+    def client_disconnected(self, client: Any) -> None:
+        client_id = getattr(client, "id", None)
+        if client_id:
+            self.engine.release_client(client_id)
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         src_ip = _extract_client_ip(flow.client_conn)
@@ -895,7 +915,7 @@ class AgentPolicyAddon:
         self._register_flow(src_ip, flow)
         sec = self._current_secrets(slot)
         host = flow.request.pretty_host
-        client_sni = self._sni_by_client.get(flow.client_conn.id) or getattr(
+        client_sni = self.engine.get_client_sni(flow.client_conn.id) or getattr(
             flow.client_conn, "sni", None
         )
         ctx = RequestContext(
@@ -912,9 +932,7 @@ class AgentPolicyAddon:
         if decision.allowed:
             pinned = flow.metadata.get("pinned_ip")
             if pinned:
-                self._pinned_ip_by_client[(flow.client_conn.id, normalize_host(host))] = str(
-                    pinned
-                )
+                self.engine.record_pinned_ip(flow.client_conn.id, host, str(pinned))
         self._emit_and_enforce(
             decision,
             host=host,
@@ -958,17 +976,13 @@ class AgentPolicyAddon:
             http_headers=_headers_to_dict(flow.request.headers),
         ):
             return
-        self.killswitch.send(
+        self.killswitch.record_counter(
+            "agent_vm_egress_bytes_total",
             {
-                "type": "metric",
-                "kind": "counter",
-                "name": "agent_vm_egress_bytes_total",
-                "labels": {
-                    "host": normalize_host(host),
-                    "bucket": self.engine.bucket_for_host(host),
-                },
-                "value": len(body),
-            }
+                "host": normalize_host(host),
+                "bucket": self.engine.bucket_for_host(host),
+            },
+            len(body),
         )
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
@@ -991,10 +1005,7 @@ class AgentPolicyAddon:
         addr = flow.server_conn.address
         host = str(addr[0]) if addr else ""
         port = int(addr[1]) if addr and len(addr) > 1 else None
-        decision = self.engine._reject(
-            "raw_tcp_blocked",
-            "Raw non-HTTP TCP stream rejected by agent-proxy",
-        )
+        decision = self.engine.check_raw_tcp()
         self._emit_and_enforce(
             decision,
             host=host,

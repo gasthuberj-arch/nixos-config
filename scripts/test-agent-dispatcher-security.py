@@ -78,13 +78,14 @@ class FakeFlow:
         self.killed = True
 
 
-class RecordingKillSwitch:
-    """In-memory KillSwitchClient substitute capturing all IPC messages."""
+class RecordingKillSwitch(common.KillSwitchClient):
+    """In-memory KillSwitchClient using an injected transport adapter."""
 
     def __init__(self) -> None:
         self.messages: list[dict[str, object]] = []
+        super().__init__("", transport=self._record)
 
-    def send(self, payload: dict[str, object]) -> dict[str, object]:
+    def _record(self, payload: dict[str, object]) -> dict[str, object]:
         self.messages.append(payload)
         return {"ok": True}
 
@@ -464,6 +465,73 @@ class AddonHookTests(unittest.TestCase):
         addon.tcp_start(tcp_flow)
         self.assertTrue(tcp_flow.killed)
 
+    def test_tls_pinning_action_and_client_disconnect_eviction(self) -> None:
+        for mode, expected_action in (
+            ("monitor", proxy_mod.DecisionAction.MONITOR_ALERT),
+            ("block", proxy_mod.DecisionAction.MONITOR_ALERT),
+            ("kill", proxy_mod.DecisionAction.KILL),
+        ):
+            eng = proxy_mod.PolicyEngine(
+                {
+                    "enforce_mode": mode,
+                    "kill_on_tls_pinning": True,
+                    "allowed_hosts": ["example.org"],
+                },
+                resolver=lambda _h: ["93.184.216.34"],
+            )
+            ks = RecordingKillSwitch()
+            addon = proxy_mod.AgentPolicyAddon(
+                config={}, engine=eng, killswitch=ks, slots=_make_slots()
+            )
+            client = SimpleNamespace(id="c1", peername=("10.240.0.11", 50002))
+            ch = SimpleNamespace(
+                context=SimpleNamespace(client=client),
+                client_hello=SimpleNamespace(sni="example.org"),
+                ignore_connection=False,
+            )
+            addon.tls_clienthello(ch)
+            self.assertEqual(eng.get_client_sni("c1"), "example.org")
+            sni, dec = eng.check_tls_handshake_failure("c1")
+            self.assertEqual(sni, "example.org")
+            self.assertEqual(dec.action, expected_action)
+
+            addon.tls_failed_client(SimpleNamespace(context=SimpleNamespace(client=client)))
+            events = [m for m in ks.messages if m.get("type") == "event"]
+            kills = [m for m in ks.messages if m.get("type") == "kill"]
+            self.assertEqual(events[0]["action"], "kill" if mode == "kill" else "monitor")
+            self.assertEqual(len(kills), 1 if mode == "kill" else 0)
+
+            addon.client_disconnected(client)
+            self.assertIsNone(eng.get_client_sni("c1"))
+            self.assertEqual(eng._pinned_ip_by_client, {})
+
+    def test_resolve_server_connect_ssrf_and_pin_reuse(self) -> None:
+        calls = 0
+
+        def counting_resolver(_h: str) -> list[str]:
+            nonlocal calls
+            calls += 1
+            return ["93.184.216.34"]
+
+        eng = proxy_mod.PolicyEngine(
+            {"enforce_mode": "block", "allowed_hosts": ["example.org"]},
+            resolver=counting_resolver,
+        )
+        bad_ip = eng.resolve_server_connect("c2", "127.0.0.1", 8080)
+        self.assertFalse(bad_ip.allowed)
+        self.assertEqual(bad_ip.rule, "ssrf_non_public_ip")
+
+        first = eng.resolve_server_connect("c2", "example.org", 443)
+        second = eng.resolve_server_connect("c2", "example.org", 443)
+        self.assertTrue(first.allowed)
+        self.assertEqual(second.resolved_ip, "93.184.216.34")
+        self.assertEqual(calls, 1)
+
+        eng.release_client("c2")
+        third = eng.resolve_server_connect("c2", "example.org", 443)
+        self.assertTrue(third.allowed)
+        self.assertEqual(calls, 2)
+
     def test_request_gzip_hook_sends_rich_forensics(self) -> None:
         eng = proxy_mod.PolicyEngine(
             {"enforce_mode": "kill", "allowed_hosts": ["example.org"]},
@@ -746,18 +814,39 @@ class KillSwitchTests(unittest.TestCase):
                 client = common.KillSwitchClient(sock_path)
                 bad = client.send({"type": "metric", "kind": "counter", "name": "bogus_metric", "value": 1})
                 self.assertEqual(bad["ok"], False)
+                with self.assertRaises(ValueError):
+                    client.record_counter("bogus_metric", {}, 1)
+                with self.assertRaises(ValueError):
+                    client.record_counter("agent_vm_egress_quota_used_bytes", {"slot": "1"}, 1)
 
-                good = client.send(
-                    {
-                        "type": "metric",
-                        "kind": "gauge",
-                        "name": "agent_vm_egress_quota_used_bytes",
-                        "labels": {"slot": "1"},
-                        "value": 1234,
-                    }
-                )
+                good = client.set_gauge("agent_vm_egress_quota_used_bytes", {"slot": "1"}, 1234)
                 self.assertEqual(good["ok"], True)
                 self.assertIn('agent_vm_egress_quota_used_bytes{slot="1"} 1234', ctrl.metrics.render())
+
+                # Watcher findings route cleanly through typed KillSwitchClient methods
+                watch_mod._emit_finding(
+                    client,
+                    watch_mod.MetricEvent(
+                        name="agent_vm_dns_queries_total",
+                        labels={"qtype": "A"},
+                        value=2,
+                    ),
+                    common.EnforceMode.MONITOR,
+                )
+                self.assertIn('agent_vm_dns_queries_total{qtype="A"} 2', ctrl.metrics.render())
+
+                watch_mod._emit_finding(
+                    client,
+                    watch_mod.PolicyViolation(
+                        rule="dns_forbidden_qtype",
+                        host="example.org",
+                        detail="TXT query",
+                        src_ip="10.240.0.11",
+                        slot=1,
+                    ),
+                    common.EnforceMode.MONITOR,
+                )
+                self.assertIn('agent_vm_policy_events_total', ctrl.metrics.render())
             finally:
                 stop.set()
                 srv.close()

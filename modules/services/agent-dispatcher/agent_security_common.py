@@ -6,6 +6,7 @@ this module without extra Python dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 import ipaddress
@@ -194,15 +195,48 @@ class SlotRegistry:
         return [self._by_slot[k] for k in sorted(self._by_slot)]
 
 
-class KillSwitchClient:
-    """Thread-safe AF_UNIX JSON-lines client for agent-dispatcher-killswitch."""
+METRIC_DEFINITIONS: dict[str, tuple[str, str]] = {
+    "agent_vm_egress_bytes_total": (
+        "counter",
+        "Total outbound HTTP/S bytes observed by the agent proxy by host and bucket.",
+    ),
+    "agent_vm_egress_quota_used_bytes": (
+        "gauge",
+        "Current nftables slot<N>_egress quota byte usage by slot.",
+    ),
+    "agent_vm_dns_queries_total": (
+        "counter",
+        "Total DNS queries and replies observed on br-agent.",
+    ),
+    "agent_vm_policy_events_total": (
+        "counter",
+        "Total agent network policy events by source, rule, and action.",
+    ),
+    "agent_vm_kill_switch_triggers_total": (
+        "counter",
+        "Total times the automated VM kill-switch fired by rule and source.",
+    ),
+}
 
-    def __init__(self, socket_path: str, *, log_event: str = "killswitch_ipc_error") -> None:
+
+class KillSwitchClient:
+    """Thread-safe typed reporter and AF_UNIX JSON-lines client for agent-dispatcher-killswitch."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        log_event: str = "killswitch_ipc_error",
+        transport: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    ) -> None:
         self.socket_path = socket_path
         self.log_event = log_event
+        self._transport = transport
         self._lock = threading.Lock()
 
     def send(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if self._transport is not None:
+            return self._transport(payload)
         if not self.socket_path:
             return None
         line = (json.dumps(payload) + "\n").encode("utf-8")
@@ -224,3 +258,73 @@ class KillSwitchClient:
                     flush=True,
                 )
         return None
+
+    def report_violation(
+        self,
+        *,
+        source: str,
+        rule: str,
+        action: str,
+        slot: int | None,
+        src_ip: str = "",
+        host: str = "",
+        detail: str = "",
+        trigger_kill: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        base: dict[str, Any] = {
+            "source": source,
+            "rule": rule,
+            "slot": slot,
+            "src_ip": src_ip,
+            "dst_host": host,
+            "host": host,
+            "detail": detail,
+        }
+        if extra:
+            base.update(extra)
+        event_resp = self.send({**base, "type": "event", "action": action})
+        if trigger_kill:
+            return self.send({**base, "type": "kill"})
+        return event_resp
+
+    def _record_metric(
+        self,
+        kind: str,
+        name: str,
+        labels: dict[str, str],
+        value: float,
+    ) -> dict[str, Any] | None:
+        if name not in METRIC_DEFINITIONS:
+            raise ValueError(f"unknown metric: {name!r}")
+        expected_kind, _ = METRIC_DEFINITIONS[name]
+        if kind != expected_kind:
+            raise ValueError(f"metric {name!r} expects kind {expected_kind!r}, got {kind!r}")
+        return self.send(
+            {
+                "type": "metric",
+                "kind": kind,
+                "name": name,
+                "labels": {str(k): str(v) for k, v in labels.items()},
+                "value": value,
+            }
+        )
+
+    def record_counter(
+        self,
+        name: str,
+        labels: dict[str, str],
+        value: float = 1.0,
+    ) -> dict[str, Any] | None:
+        return self._record_metric("counter", name, labels, value)
+
+    def set_gauge(
+        self,
+        name: str,
+        labels: dict[str, str],
+        value: float,
+    ) -> dict[str, Any] | None:
+        return self._record_metric("gauge", name, labels, value)
+
+    def clear_slot(self, slot: int | None) -> dict[str, Any] | None:
+        return self.send({"type": "clear_slot", "slot": slot})

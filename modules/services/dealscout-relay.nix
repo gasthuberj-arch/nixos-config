@@ -6,11 +6,8 @@
   ...
 }: let
   cfg = config.homelab.services.dealscout-relay;
-  metricsEnabled =
-    (config.homelab.services.grafana.enable or false)
-    && (config.homelab.services.grafana.prometheus.enable or false)
-    && (config.homelab.services.grafana.exporters.node or false);
-  textfileDir = "/run/node-exporter-textfile";
+  textfile = config.homelab.services.grafana.prometheus.textfileCollector;
+  metricsEnabled = textfile.enable;
 
   configFile = pkgs.writeText "dealscout-relay-config.json" (builtins.toJSON {
     target_base_url = cfg.targetBaseUrl;
@@ -18,7 +15,7 @@
     inherit (cfg) feeds;
     metrics_file =
       if metricsEnabled
-      then "${textfileDir}/dealscout-relay.prom"
+      then "${textfile.dir}/dealscout-relay.prom"
       else null;
   });
 in {
@@ -78,7 +75,37 @@ in {
       }
     ];
 
-    users.groups.node-exporter-textfile = lib.mkIf metricsEnabled {};
+    users.groups.${textfile.group} = lib.mkIf metricsEnabled {};
+
+    homelab.services.grafana.alertGroups = lib.mkIf metricsEnabled [
+      {
+        name = "dealscout-relay";
+        folder = "Services";
+        interval = "1m";
+        thresholdAlerts = [
+          {
+            uid = "dealscout-relay-feed-failing";
+            title = "DealScout relay feed failing";
+            summary = "DealScout RSS relay feed {{ $labels.slug }} has 3+ consecutive failures";
+            description = "Feed {{ $labels.slug }} has failed 3 or more consecutive checks or ingests. Inspect journald logs for dealscout-relay.service.";
+            expr = "dealscout_relay_feed_consecutive_failures";
+            threshold = 2;
+            forDuration = "15m";
+            service = "dealscout-relay";
+          }
+          {
+            uid = "dealscout-relay-feed-blocked";
+            title = "DealScout relay feed blocked (403/429)";
+            summary = "DealScout RSS relay feed {{ $labels.slug }} is returning 403 or 429";
+            description = "Upstream returned HTTP 403 or 429 for feed {{ $labels.slug }} and it remains in backoff or blocked. Inspect journald logs for dealscout-relay.service.";
+            expr = "(dealscout_relay_feed_last_http_status == bool 403) + (dealscout_relay_feed_last_http_status == bool 429)";
+            threshold = 0;
+            forDuration = "15m";
+            service = "dealscout-relay";
+          }
+        ];
+      }
+    ];
 
     homelab.hardening.secretPaths = lib.optional (cfg.tokenFile != null) (toString cfg.tokenFile);
 
@@ -95,12 +122,12 @@ in {
           StateDirectory = "dealscout-relay";
           StateDirectoryMode = "0700";
           LoadCredential = ["admin_ingest_token:${toString cfg.tokenFile}"];
-          SupplementaryGroups = lib.optional metricsEnabled "node-exporter-textfile";
+          SupplementaryGroups = lib.optional metricsEnabled textfile.group;
           UMask = "0077";
         }
         // mkHardenedService {
           # Leading '-' prevents 226/NAMESPACE if the textfile directory does not yet exist.
-          readWritePaths = lib.optional metricsEnabled "-${textfileDir}";
+          readWritePaths = lib.optional metricsEnabled "-${textfile.dir}";
           extraConfig = {
             CapabilityBoundingSet = "";
             AmbientCapabilities = "";

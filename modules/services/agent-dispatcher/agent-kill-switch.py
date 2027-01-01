@@ -37,7 +37,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from agent_security_common import SlotInfo, SlotRegistry  # noqa: E402
+from agent_security_common import METRIC_DEFINITIONS, SlotInfo, SlotRegistry  # noqa: E402
 
 
 SENSITIVE_KEYS = frozenset(
@@ -59,29 +59,6 @@ SENSITIVE_KEYS = frozenset(
 AUTH_HEADER_RE = re.compile(
     r"(?i)\b((?:Bearer|Basic|token)\s+)([A-Za-z0-9._\-+/=]{6,})"
 )
-
-METRIC_DEFINITIONS: dict[str, tuple[str, str]] = {
-    "agent_vm_egress_bytes_total": (
-        "counter",
-        "Total outbound HTTP/S bytes observed by the agent proxy by host and bucket.",
-    ),
-    "agent_vm_egress_quota_used_bytes": (
-        "gauge",
-        "Current nftables slot<N>_egress quota byte usage by slot.",
-    ),
-    "agent_vm_dns_queries_total": (
-        "counter",
-        "Total DNS queries and replies observed on br-agent.",
-    ),
-    "agent_vm_policy_events_total": (
-        "counter",
-        "Total agent network policy events by source, rule, and action.",
-    ),
-    "agent_vm_kill_switch_triggers_total": (
-        "counter",
-        "Total times the automated VM kill-switch fired by rule and source.",
-    ),
-}
 
 
 def redact_text(text: str, secrets: Iterable[str] = ()) -> str:

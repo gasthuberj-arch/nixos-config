@@ -79,68 +79,12 @@ with lib; let
     ];
   };
 
-  agentDispatcherAlerts =
-    optionals (
-      (config.homelab.services.agentDispatcher.enable or false)
-      && (config.homelab.services.agentDispatcher.monitoring.enable or false)
-    ) [
-      {
-        orgId = 1;
-        name = "agent-dispatcher-security";
-        folder = "Security";
-        interval = "1m";
-        rules = [
-          (mkThresholdAlert {
-            uid = "agent-vm-kill-switch-triggered";
-            title = "Agent orb kill-switch triggered";
-            summary = "Automated agent orb kill-switch fired";
-            description = "One or more agent orbs triggered host security containment (increase(agent_vm_kill_switch_triggers_total[5m]) > 0). Inspect kill-reasons and incident logs on homelab.";
-            expr = "sum(increase(agent_vm_kill_switch_triggers_total[5m]))";
-            threshold = 0;
-            forDuration = "0s";
-            severity = "critical";
-            service = "agent-dispatcher";
-          })
-        ];
-      }
-    ];
-
-  dealscoutRelayAlerts =
-    optionals (
-      (config.homelab.services.dealscout-relay.enable or false)
-      && textfileCollectorEnabled
-    ) [
-      {
-        orgId = 1;
-        name = "dealscout-relay";
-        folder = "Services";
-        interval = "1m";
-        rules = [
-          (mkThresholdAlert {
-            uid = "dealscout-relay-feed-failing";
-            title = "DealScout relay feed failing";
-            summary = "DealScout RSS relay feed {{ $labels.slug }} has 3+ consecutive failures";
-            description = "Feed {{ $labels.slug }} has failed 3 or more consecutive checks or ingests. Inspect journald logs for dealscout-relay.service.";
-            expr = "dealscout_relay_feed_consecutive_failures";
-            threshold = 2;
-            forDuration = "15m";
-            service = "dealscout-relay";
-          })
-          (mkThresholdAlert {
-            uid = "dealscout-relay-feed-blocked";
-            title = "DealScout relay feed blocked (403/429)";
-            summary = "DealScout RSS relay feed {{ $labels.slug }} is returning 403 or 429";
-            description = "Upstream returned HTTP 403 or 429 for feed {{ $labels.slug }} and it remains in backoff or blocked. Inspect journald logs for dealscout-relay.service.";
-            expr = "(dealscout_relay_feed_last_http_status == bool 403) + (dealscout_relay_feed_last_http_status == bool 429)";
-            threshold = 0;
-            forDuration = "15m";
-            service = "dealscout-relay";
-          })
-        ];
-      }
-    ];
-
-  alertRuleGroups = agentDispatcherAlerts ++ dealscoutRelayAlerts;
+  alertRuleGroups =
+    map (group: {
+      inherit (group) orgId name folder interval;
+      rules = map mkThresholdAlert group.thresholdAlerts;
+    })
+    cfg.alertGroups;
 in {
   options.homelab.services.grafana = {
     enable = mkEnableOption "Grafana monitoring stack with Prometheus and Loki";
@@ -181,6 +125,74 @@ in {
         default = "365d";
         description = "How long to retain metrics";
       };
+
+      extraScrapeConfigs = mkOption {
+        type = types.listOf types.attrs;
+        default = [];
+        description = "Additional Prometheus scrape jobs registered by sibling modules.";
+      };
+
+      textfileCollector = {
+        enable = mkOption {
+          type = types.bool;
+          readOnly = true;
+          default = cfg.enable && cfg.prometheus.enable && cfg.exporters.node;
+          description = "Whether the Prometheus node-exporter textfile collector is active.";
+        };
+        dir = mkOption {
+          type = types.str;
+          readOnly = true;
+          default = textfileDir;
+          description = "Runtime directory watched by the Prometheus node-exporter textfile collector.";
+        };
+        group = mkOption {
+          type = types.str;
+          readOnly = true;
+          default = "node-exporter-textfile";
+          description = "Unix group granting write access to the textfile collector directory.";
+        };
+      };
+    };
+
+    alertGroups = mkOption {
+      type = types.listOf (types.submodule {
+        options = {
+          orgId = mkOption {
+            type = types.int;
+            default = 1;
+          };
+          name = mkOption {type = types.str;};
+          folder = mkOption {type = types.str;};
+          interval = mkOption {
+            type = types.str;
+            default = "1m";
+          };
+          thresholdAlerts = mkOption {
+            type = types.listOf (types.submodule {
+              options = {
+                uid = mkOption {type = types.str;};
+                title = mkOption {type = types.str;};
+                summary = mkOption {type = types.str;};
+                description = mkOption {type = types.str;};
+                expr = mkOption {type = types.str;};
+                threshold = mkOption {type = types.number;};
+                forDuration = mkOption {
+                  type = types.str;
+                  default = "0s";
+                };
+                severity = mkOption {
+                  type = types.str;
+                  default = "warning";
+                };
+                service = mkOption {type = types.str;};
+              };
+            });
+            default = [];
+          };
+        };
+      });
+      default = [];
+      description = "Grafana alert rule groups registered by sibling modules.";
     };
 
     loki = {
@@ -316,57 +328,49 @@ in {
         evaluation_interval = "15s";
       };
 
-      scrapeConfigs = [
-        # Prometheus itself
-        {
-          job_name = "prometheus";
-          static_configs = [
-            {
-              targets = ["127.0.0.1:${toString cfg.prometheus.port}"];
-            }
-          ];
-        }
+      scrapeConfigs =
+        [
+          # Prometheus itself
+          {
+            job_name = "prometheus";
+            static_configs = [
+              {
+                targets = ["127.0.0.1:${toString cfg.prometheus.port}"];
+              }
+            ];
+          }
 
-        # Node exporter (system metrics)
-        (mkIf cfg.exporters.node {
-          job_name = "node";
-          static_configs = [
-            {
-              targets = ["127.0.0.1:${toString config.services.prometheus.exporters.node.port}"];
-            }
-          ];
-        })
+          # Node exporter (system metrics)
+          (mkIf cfg.exporters.node {
+            job_name = "node";
+            static_configs = [
+              {
+                targets = ["127.0.0.1:${toString config.services.prometheus.exporters.node.port}"];
+              }
+            ];
+          })
 
-        # Systemd exporter
-        (mkIf cfg.exporters.systemd {
-          job_name = "systemd";
-          static_configs = [
-            {
-              targets = ["127.0.0.1:${toString config.services.prometheus.exporters.systemd.port}"];
-            }
-          ];
-        })
+          # Systemd exporter
+          (mkIf cfg.exporters.systemd {
+            job_name = "systemd";
+            static_configs = [
+              {
+                targets = ["127.0.0.1:${toString config.services.prometheus.exporters.systemd.port}"];
+              }
+            ];
+          })
 
-        # ZFS exporter
-        (mkIf cfg.exporters.zfs {
-          job_name = "zfs";
-          static_configs = [
-            {
-              targets = ["127.0.0.1:${toString config.services.prometheus.exporters.zfs.port}"];
-            }
-          ];
-        })
-
-        # Agent orb dispatcher security & egress metrics
-        (mkIf ((config.homelab.services.agentDispatcher.enable or false) && (config.homelab.services.agentDispatcher.monitoring.enable or false)) {
-          job_name = "agent-dispatcher";
-          static_configs = [
-            {
-              targets = ["127.0.0.1:${toString config.homelab.services.agentDispatcher.monitoring.metricsPort}"];
-            }
-          ];
-        })
-      ];
+          # ZFS exporter
+          (mkIf cfg.exporters.zfs {
+            job_name = "zfs";
+            static_configs = [
+              {
+                targets = ["127.0.0.1:${toString config.services.prometheus.exporters.zfs.port}"];
+              }
+            ];
+          })
+        ]
+        ++ cfg.prometheus.extraScrapeConfigs;
 
       # Prometheus exporters
       exporters = {

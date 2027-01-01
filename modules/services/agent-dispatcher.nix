@@ -867,5 +867,39 @@ in {
         OnUnitInactiveSec = cfg.pollInterval;
       };
     };
+
+    # --- Observability self-registration ---------------------------------
+    homelab.services.grafana = lib.mkIf cfg.monitoring.enable {
+      prometheus.extraScrapeConfigs = [
+        {
+          job_name = "agent-dispatcher";
+          static_configs = [
+            {
+              targets = ["127.0.0.1:${toString cfg.monitoring.metricsPort}"];
+            }
+          ];
+        }
+      ];
+      alertGroups = [
+        {
+          name = "agent-dispatcher-security";
+          folder = "Security";
+          interval = "1m";
+          thresholdAlerts = [
+            {
+              uid = "agent-vm-kill-switch-triggered";
+              title = "Agent orb kill-switch triggered";
+              summary = "Automated agent orb kill-switch fired";
+              description = "One or more agent orbs triggered host security containment (increase(agent_vm_kill_switch_triggers_total[5m]) > 0). Inspect kill-reasons and incident logs on homelab.";
+              expr = "sum(increase(agent_vm_kill_switch_triggers_total[5m]))";
+              threshold = 0;
+              forDuration = "0s";
+              severity = "critical";
+              service = "agent-dispatcher";
+            }
+          ];
+        }
+      ];
+    };
   };
 }

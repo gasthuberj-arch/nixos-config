@@ -308,44 +308,22 @@ def _emit_finding(
     enforce_mode: EnforceMode,
 ) -> None:
     if isinstance(finding, MetricEvent):
-        client.send(
-            {
-                "type": "metric",
-                "kind": "counter",
-                "name": finding.name,
-                "labels": finding.labels,
-                "value": finding.value,
-            }
-        )
+        client.record_counter(finding.name, finding.labels, finding.value)
         return
 
     # Watching dnsmasq logs / polling nft quotas cannot block inline.
     action = resolve_enforcement_action(enforce_mode, supports_block=False)
-    action_label = "kill" if action is DecisionAction.KILL else "monitor"
-    client.send(
-        {
-            "type": "event",
-            "source": "watcher",
-            "rule": finding.rule,
-            "action": action_label,
-            "slot": finding.slot,
-            "src_ip": finding.src_ip,
-            "host": finding.host,
-            "detail": finding.detail,
-        }
+    is_kill = action is DecisionAction.KILL
+    client.report_violation(
+        source="watcher",
+        rule=finding.rule,
+        action="kill" if is_kill else "monitor",
+        slot=finding.slot,
+        src_ip=finding.src_ip,
+        host=finding.host,
+        detail=finding.detail,
+        trigger_kill=is_kill,
     )
-    if action is DecisionAction.KILL:
-        client.send(
-            {
-                "type": "kill",
-                "source": "watcher",
-                "rule": finding.rule,
-                "slot": finding.slot,
-                "src_ip": finding.src_ip,
-                "dst_host": finding.host,
-                "detail": finding.detail,
-            }
-        )
 
 
 def _quota_poll_loop(
@@ -386,14 +364,10 @@ def _quota_poll_loop(
                 if not parsed:
                     continue
                 limit_bytes, used_bytes = parsed
-                client.send(
-                    {
-                        "type": "metric",
-                        "kind": "gauge",
-                        "name": "agent_vm_egress_quota_used_bytes",
-                        "labels": {"slot": str(slot_num)},
-                        "value": used_bytes,
-                    }
+                client.set_gauge(
+                    "agent_vm_egress_quota_used_bytes",
+                    {"slot": str(slot_num)},
+                    used_bytes,
                 )
                 if (
                     kill_on_quota

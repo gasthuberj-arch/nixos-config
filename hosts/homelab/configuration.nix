@@ -139,7 +139,10 @@
     # tokens stay off until the GitHub App secrets exist in sops.
     agentDispatcher = {
       enable = true;
-      repositories = ["gasthuberj-arch/nixos-config"];
+      repositories = [
+        "gasthuberj-arch/nixos-config"
+        "gasthuberj-arch/deal_scout"
+      ];
       githubAppId = "5944341";
       githubAppInstallationId = "186299969";
       githubPrivateKeyFile = config.sops.secrets."agent_dispatcher/github_app_private_key".path;

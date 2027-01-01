@@ -15,6 +15,7 @@ unit_active() {
 
 read -ra repos <<<"${REPOSITORIES:-}"
 if ((${#repos[@]} == 0)); then
+  echo "agent-dispatch-poll: no repositories configured"
   exit 0
 fi
 
@@ -32,12 +33,15 @@ while read -r active_unit _; do
 done < <(systemctl list-units --plain --no-legend --type=service --state=active,activating,deactivating,reloading 'agent-dispatch-*' || true)
 
 free_slots=$(python3 "$DISPATCH_HELPERS" free-slots "${free_slot_args[@]}")
+initial_free_slots=$free_slots
 if ((free_slots <= 0)); then
-  echo "agent-dispatch-poll: no free orb slot; retrying next tick"
+  echo "agent-dispatch-poll: no free orb slot (0/${max_slots}) label=${TRIGGER_LABEL} repos=(${repos[*]}); retrying next tick"
   exit 0
 fi
 
 encoded_label=$(python3 "$DISPATCH_HELPERS" urlencode "$TRIGGER_LABEL")
+matched=0
+dispatched=0
 
 for repo in "${repos[@]}"; do
   ((free_slots > 0)) || break
@@ -54,6 +58,7 @@ for repo in "${repos[@]}"; do
   fi
 
   mapfile -t issue_lines < <(jq -c '.[]' <<<"$issues_json")
+  matched=$((matched + ${#issue_lines[@]}))
   for issue_obj in "${issue_lines[@]}"; do
     ((free_slots > 0)) || break
     issue=$(jq -r '.number' <<<"$issue_obj")
@@ -94,6 +99,9 @@ for repo in "${repos[@]}"; do
     systemd-run --unit="$unit" --collect --quiet \
       "$DISPATCH_ONCE_BIN" --repo "$repo" --issue "$issue"
     echo "agent-dispatch-poll: dispatched $repo#$issue as $unit"
+    dispatched=$((dispatched + 1))
     free_slots=$((free_slots - 1))
   done
 done
+
+echo "agent-dispatch-poll: polled ${#repos[@]} repo(s) (${repos[*]}) label=${TRIGGER_LABEL} free_slots=${initial_free_slots}/${max_slots} matched=${matched} dispatched=${dispatched}"

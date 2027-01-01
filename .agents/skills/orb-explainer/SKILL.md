@@ -51,6 +51,14 @@ Done when the output is a self-contained, copy-pasteable prompt tailored to the 
 - **GitHub (secretless guest)**: guests receive a random canary in `/run/orb-job/github_token` (re-read on every `git`/`gh` call), while `agent-proxy` injects the real 1-hour single-repo GitHub App token (re-minted every 30 min) strictly for exact pinned repo endpoints.
 - **Agent OAuth (`agy`)**: for allowlisted repos, the owner's Google OAuth credentials are copied per boot into guest tmpfs `~/.gemini` and never persisted on the ZFS dataset (not secretless-swapped because `agy` manages its own refresh token).
 
+### Debugging & observability
+
+- **Poller:** `systemctl status agent-dispatcher.timer` and `journalctl -u agent-dispatcher.service` (logs configured repos, `TRIGGER_LABEL`, free slots, and matched/dispatched counts each tick; sorts open matching issues ascending by issue number).
+- **Batch job wrapper:** `journalctl -u agent-dispatch-<repo-slug>-i<N>.service`.
+- **Guest VM console:** `journalctl -u orb-<id>`.
+- **Live inventory:** `sudo orb list` (or `--json`).
+- **Security plane & root-only state (`0700 root:root`):** `agent-dispatcher-{dns,proxy,watcher,killswitch}.service`, `/persist/orbs/state`, `/run/orbs/results`, `/run/agent-dispatcher/{slots,incidents,kill-reasons}`.
+
 ### Primary sources (`gasthuberj-arch/nixos-config`)
 
 - `docs/adr/0006-persistent-agent-orbs.md`

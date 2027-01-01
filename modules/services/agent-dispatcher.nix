@@ -241,17 +241,20 @@
     text = builtins.readFile ./agent-dispatcher/mint-github-app-token.sh;
   };
 
+  dispatchHelpers = ./agent-dispatcher/dispatch_helpers.py;
+
   orb = pkgs.writeShellApplication {
     name = "orb";
     runtimeInputs =
       lib.optional githubApp mintToken
       ++ [config.boot.zfs.package]
-      ++ (with pkgs; [jq coreutils findutils gnused util-linux systemd nftables iproute2 openssl openssh]);
+      ++ (with pkgs; [jq coreutils findutils gnused util-linux systemd nftables iproute2 openssl openssh python3]);
     runtimeEnv = {
       ORB_SLOTS_JSON = slotsJson;
       ORB_RUN_DIR = orbRunDir;
       ORB_STATE_ROOT = orbStateRoot;
       AGENT_RUN_DIR = runDir;
+      DISPATCH_HELPERS = dispatchHelpers;
       PROXY_USER = proxyUser;
       MONITORING_ENABLED = lib.boolToString cfg.monitoring.enable;
       PROXY_ENABLED = lib.boolToString cfg.proxy.enable;
@@ -278,8 +281,6 @@
     excludeShellChecks = ["SC2016"];
     text = builtins.readFile ./agent-dispatcher/orb.sh;
   };
-
-  dispatchHelpers = ./agent-dispatcher/dispatch_helpers.py;
 
   dispatchOnce = pkgs.writeShellApplication {
     name = "agent-dispatch-once";
@@ -483,7 +484,8 @@ in {
       };
       maxBodySizeMb = lib.mkOption {
         type = lib.types.int;
-        default = 64;
+        default = 512;
+        description = "Max HTTP body size in MB for mitmdump (also caps streamed responses such as large cache.nixos.org NARs like gcc).";
       };
       llmApiHost = lib.mkOption {
         type = lib.types.str;

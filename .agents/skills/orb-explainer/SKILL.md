@@ -22,7 +22,7 @@ Done when the output is a self-contained, copy-pasteable prompt tailored to the 
 ### Architecture & CLI
 
 - Homelab "orbs" are Cloud Hypervisor NixOS microVMs built with `microvm.nix`, each bound to one repo and branch.
-- The host CLI `orb` manages lifecycle idempotently: `spawn`, `pause`, `delete`, `attach`, `wait`, `list`, `refresh-tokens`, and `gc`.
+- The host CLI `orb` manages lifecycle idempotently: `spawn`, `pause`, `delete`, `attach`, `logs`, `wait`, `list`, `refresh-tokens`, and `gc`.
 
 ### Slot pool & lifecycle
 
@@ -54,6 +54,7 @@ Done when the output is a self-contained, copy-pasteable prompt tailored to the 
 ### Debugging & observability
 
 - **Poller:** `systemctl status agent-dispatcher.timer` and `journalctl -u agent-dispatcher.service` (logs configured repos, `TRIGGER_LABEL`, free slots, and matched/dispatched counts each tick; sorts open matching issues ascending by issue number).
+- **Live logs:** `sudo orb logs [1,2 | <id>] [--vm-only] [--no-follow] [journalctl args]` (defaults to all running orbs, following VM + batch wrapper logs live; supports empty-slot warnings and post-mortem IDs).
 - **Batch job wrapper:** `journalctl -u agent-dispatch-<repo-slug>-i<N>.service`.
 - **Guest VM console:** `journalctl -u orb-<id>`.
 - **Live inventory:** `sudo orb list` (or `--json`).

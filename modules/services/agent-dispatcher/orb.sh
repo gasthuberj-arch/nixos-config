@@ -31,6 +31,8 @@ usage: orb spawn OWNER/REPO [--name ID] [--branch B]   default id = repo name
        orb delete ID                     stop, destroy the dataset, forget it
        orb list [--json]
        orb attach ID [ssh args, e.g. -L 8080:localhost:8080]
+       orb logs [TARGETS...] [--vm-only] [--no-follow] [journalctl args]
+                                         follow VM + batch wrapper logs (slots, IDs, or all running)
        orb wait ID                       block until stopped, print result JSON
        orb refresh-tokens                re-mint GitHub tokens of running orbs
        orb gc                            expire idle orbs, purge trash, reap orphans
@@ -586,6 +588,43 @@ cmd_attach() {
   cmd_ssh "$id" -t "$@" -- tmux new-session -A -s main
 }
 
+cmd_logs() {
+  local vm_only=false follow=true targets=() journal_args=() helper_args=() resolved="" units=() jcmd=(journalctl) u
+  while (($#)); do
+    case "$1" in
+    --vm-only) vm_only=true && shift ;;
+    --no-follow) follow=false && shift ;;
+    --)
+      shift
+      journal_args=("$@")
+      break
+      ;;
+    -*)
+      journal_args=("$@")
+      break
+      ;;
+    *)
+      targets+=("$1") && shift
+      ;;
+    esac
+  done
+
+  reconcile
+  helper_args=(resolve-log-units --state-dir "$STATE" --slots-run-dir "$SEC_RUN/slots")
+  if [[ "$vm_only" == true ]]; then helper_args+=(--vm-only); fi
+  if ((${#targets[@]} > 0)); then helper_args+=(-- "${targets[@]}"); fi
+
+  resolved=$(python3 "$DISPATCH_HELPERS" "${helper_args[@]}") || exit $?
+  mapfile -t units <<<"$resolved"
+
+  if [[ "$follow" == true ]]; then jcmd+=(-f); fi
+  for u in "${units[@]}"; do
+    [[ -n "$u" ]] && jcmd+=(-u "$u")
+  done
+  jcmd+=("${journal_args[@]}")
+  exec "${jcmd[@]}"
+}
+
 cmd_wait() {
   local id=${1:?usage: orb wait ID} kr_json="null"
   exists "$id" || die "no such orb: $id"
@@ -729,6 +768,7 @@ pause) cmd_pause "$@" ;;
 delete) cmd_delete "$@" ;;
 list | ls) cmd_list "$@" ;;
 attach) cmd_attach "$@" ;;
+logs) cmd_logs "$@" ;;
 wait) cmd_wait "$@" ;;
 refresh-tokens) cmd_refresh_tokens ;;
 gc) cmd_gc ;;

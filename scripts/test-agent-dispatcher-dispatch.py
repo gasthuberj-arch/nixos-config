@@ -269,6 +269,127 @@ class StaleLabelsTests(unittest.TestCase):
         )
 
 
+class ResolveLogUnitsTests(unittest.TestCase):
+    def _seed(self, tmp: str) -> tuple[Path, Path]:
+        state = Path(tmp) / "state"
+        slots = Path(tmp) / "slots"
+        state.mkdir()
+        slots.mkdir()
+        (state / "deal-scout-i47.json").write_text(
+            json.dumps(
+                {
+                    "id": "deal-scout-i47",
+                    "repo": "gasthuberj-arch/deal_scout",
+                    "state": "running",
+                    "slot": 1,
+                    "mode": "batch",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (state / "nixos-config.json").write_text(
+            json.dumps(
+                {
+                    "id": "nixos-config",
+                    "repo": "gasthuberj-arch/nixos-config",
+                    "state": "running",
+                    "slot": 2,
+                    "mode": "interactive",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (state / "old-batch-i9.json").write_text(
+            json.dumps(
+                {
+                    "id": "old-batch-i9",
+                    "repo": "gasthuberj-arch/deal_scout",
+                    "state": "paused",
+                    "slot": None,
+                    "mode": "batch",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (state / ".tmp.ignored.json").write_text("not-json", encoding="utf-8")
+        (slots / "slot1.json").write_text(
+            json.dumps({"repo": "gasthuberj-arch/deal_scout", "issue": 47}),
+            encoding="utf-8",
+        )
+        return state, slots
+
+    def test_default_all_running_ordered_by_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state, slots = self._seed(tmp)
+            units, warnings = helpers.resolve_log_units(str(state), str(slots), [])
+            self.assertEqual(warnings, [])
+            self.assertEqual(
+                units,
+                [
+                    "orb-deal-scout-i47.service",
+                    "agent-dispatch-gasthuberj-arch-deal-scout-i47.service",
+                    "orb-nixos-config.service",
+                ],
+            )
+
+    def test_slots_comma_space_dedup_and_vm_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state, slots = self._seed(tmp)
+            units, warnings = helpers.resolve_log_units(
+                str(state), str(slots), ["1,2", "deal-scout-i47"]
+            )
+            self.assertEqual(warnings, [])
+            self.assertEqual(
+                units,
+                [
+                    "orb-deal-scout-i47.service",
+                    "agent-dispatch-gasthuberj-arch-deal-scout-i47.service",
+                    "orb-nixos-config.service",
+                ],
+            )
+            units_vm, _ = helpers.resolve_log_units(
+                str(state), str(slots), ["1", "2"], vm_only=True
+            )
+            self.assertEqual(
+                units_vm,
+                ["orb-deal-scout-i47.service", "orb-nixos-config.service"],
+            )
+
+    def test_empty_slot_warning_and_all_empty_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state, slots = self._seed(tmp)
+            units, warnings = helpers.resolve_log_units(str(state), str(slots), ["4,2"])
+            self.assertEqual(warnings, ["slot 4 has no running orb"])
+            self.assertEqual(units, ["orb-nixos-config.service"])
+            with self.assertRaises(ValueError):
+                helpers.resolve_log_units(str(state), str(slots), ["3", "4"])
+
+    def test_no_running_orbs_default_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty"
+            empty.mkdir()
+            with self.assertRaises(ValueError):
+                helpers.resolve_log_units(str(empty), "", [])
+
+    def test_paused_and_deleted_orb_ids_and_invalid_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state, slots = self._seed(tmp)
+            units, warnings = helpers.resolve_log_units(
+                str(state), str(slots), ["old-batch-i9", "gone-i12"]
+            )
+            self.assertEqual(warnings, [])
+            self.assertEqual(
+                units,
+                [
+                    "orb-old-batch-i9.service",
+                    "agent-dispatch-gasthuberj-arch-deal-scout-i9.service",
+                    "orb-gone-i12.service",
+                ],
+            )
+            with self.assertRaises(ValueError):
+                helpers.resolve_log_units(str(state), str(slots), ["BAD_ID!"])
+
+
 class CliTests(unittest.TestCase):
     def _run(self, args: list[str], stdin_data: str = "") -> str:
         proc = subprocess.run(
@@ -350,6 +471,40 @@ class CliTests(unittest.TestCase):
 
             encoded = self._run(["urlencode", "needs triage/ready"])
             self.assertEqual(encoded.strip(), "needs%20triage%2Fready")
+
+            state_dir = Path(tmp) / "state"
+            slots_dir = Path(tmp) / "slots"
+            state_dir.mkdir()
+            slots_dir.mkdir()
+            (state_dir / "demo-i5.json").write_text(
+                json.dumps(
+                    {
+                        "id": "demo-i5",
+                        "repo": "Org/Repo",
+                        "state": "running",
+                        "slot": 1,
+                        "mode": "batch",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (slots_dir / "slot1.json").write_text(
+                json.dumps({"repo": "Org/Repo", "issue": 5}), encoding="utf-8"
+            )
+            resolved = self._run(
+                [
+                    "resolve-log-units",
+                    "--state-dir",
+                    str(state_dir),
+                    "--slots-run-dir",
+                    str(slots_dir),
+                    "1",
+                ]
+            )
+            self.assertEqual(
+                resolved.splitlines(),
+                ["orb-demo-i5.service", "agent-dispatch-org-repo-i5.service"],
+            )
 
 
 if __name__ == "__main__":

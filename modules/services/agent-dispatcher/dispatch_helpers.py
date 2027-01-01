@@ -23,6 +23,8 @@ ANY_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
 HR_RE = re.compile(r"^\s*---+\s*$")
 HASH_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)")
 URL_ISSUE_RE = re.compile(r"https?://github\.com/[^/\s]+/[^/\s]+/issues/(\d+)")
+ORB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+BATCH_ISSUE_SUFFIX_RE = re.compile(r"-i(\d+)$")
 
 STALE_OUTCOME_LABELS = (
     "agent-needs-clarification",
@@ -164,6 +166,127 @@ def stale_labels_to_remove(issue: dict[str, Any], trigger_label: str) -> list[st
     return result
 
 
+def _batch_wrapper_unit(entry: dict[str, Any], slots_run_dir: str) -> str | None:
+    """Resolve the batch dispatch wrapper systemd unit for a batch orb entry."""
+    if entry.get("mode") != "batch":
+        return None
+    repo = entry.get("repo")
+    issue: int | None = None
+    slot = entry.get("slot")
+    if isinstance(slot, int) and slots_run_dir:
+        slot_path = Path(slots_run_dir) / f"slot{slot}.json"
+        if slot_path.is_file():
+            try:
+                slot_meta = json.loads(slot_path.read_text(encoding="utf-8"))
+                if isinstance(slot_meta.get("repo"), str) and slot_meta["repo"]:
+                    repo = slot_meta["repo"]
+                if isinstance(slot_meta.get("issue"), int) and not isinstance(
+                    slot_meta.get("issue"), bool
+                ):
+                    issue = slot_meta["issue"]
+            except (OSError, ValueError):
+                pass
+    if issue is None:
+        orb_id = str(entry.get("id") or "")
+        match = BATCH_ISSUE_SUFFIX_RE.search(orb_id)
+        if match:
+            issue = int(match.group(1))
+    if isinstance(repo, str) and repo and issue is not None:
+        return f"{dispatch_unit_name(repo, issue)}.service"
+    return None
+
+
+def resolve_log_units(
+    state_dir: str,
+    slots_run_dir: str,
+    targets: list[str],
+    *,
+    vm_only: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Resolve orb slot/ID targets into deduplicated systemd unit names and warnings."""
+    entries: dict[str, dict[str, Any]] = {}
+    running_by_slot: dict[int, dict[str, Any]] = {}
+    state_path = Path(state_dir)
+    if state_path.is_dir():
+        for path in sorted(state_path.glob("*.json")):
+            if path.name.startswith("."):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            orb_id = str(data.get("id") or path.stem)
+            data.setdefault("id", orb_id)
+            entries[orb_id] = data
+            slot = data.get("slot")
+            if data.get("state") == "running" and isinstance(slot, int) and not isinstance(slot, bool):
+                running_by_slot[slot] = data
+
+    tokens: list[str] = []
+    for raw in targets:
+        for part in raw.split(","):
+            tok = part.strip()
+            if tok:
+                tokens.append(tok)
+
+    units: list[str] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+
+    def _add(unit: str) -> None:
+        if unit not in seen:
+            seen.add(unit)
+            units.append(unit)
+
+    if not tokens:
+        running = sorted(
+            (e for e in entries.values() if e.get("state") == "running"),
+            key=lambda e: (
+                e["slot"]
+                if isinstance(e.get("slot"), int) and not isinstance(e.get("slot"), bool)
+                else 9999,
+                str(e.get("id") or ""),
+            ),
+        )
+        if not running:
+            raise ValueError("no running orbs (pass an orb ID to inspect historical logs)")
+        for entry in running:
+            _add(f"orb-{entry['id']}.service")
+            if not vm_only:
+                wrapper = _batch_wrapper_unit(entry, slots_run_dir)
+                if wrapper:
+                    _add(wrapper)
+        return units, warnings
+
+    for tok in tokens:
+        if tok.isdigit():
+            slot_num = int(tok)
+            entry = running_by_slot.get(slot_num)
+            if entry is None:
+                warnings.append(f"slot {tok} has no running orb")
+                continue
+            _add(f"orb-{entry['id']}.service")
+            if not vm_only:
+                wrapper = _batch_wrapper_unit(entry, slots_run_dir)
+                if wrapper:
+                    _add(wrapper)
+        else:
+            if not ORB_ID_RE.match(tok):
+                raise ValueError(f"invalid orb id or slot: {tok}")
+            _add(f"orb-{tok}.service")
+            entry = entries.get(tok)
+            if not vm_only and entry is not None:
+                wrapper = _batch_wrapper_unit(entry, slots_run_dir)
+                if wrapper:
+                    _add(wrapper)
+
+    if not units:
+        raise ValueError("no matching orbs to tail")
+    return units, warnings
+
+
 def _read_json(path: str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -195,6 +318,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     url_p = sub.add_parser("urlencode")
     url_p.add_argument("value")
+
+    logs_p = sub.add_parser("resolve-log-units")
+    logs_p.add_argument("--state-dir", required=True)
+    logs_p.add_argument("--slots-run-dir", default="")
+    logs_p.add_argument("--vm-only", action="store_true")
+    logs_p.add_argument("targets", nargs="*")
 
     return parser
 
@@ -237,6 +366,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "urlencode":
         print(quote(args.value, safe=""))
+        return 0
+
+    if args.command == "resolve-log-units":
+        try:
+            units, warnings = resolve_log_units(
+                args.state_dir,
+                args.slots_run_dir,
+                args.targets,
+                vm_only=args.vm_only,
+            )
+        except ValueError as exc:
+            print(f"orb logs: {exc}", file=sys.stderr)
+            return 1
+        for warn in warnings:
+            print(f"orb logs: warning: {warn}", file=sys.stderr)
+        for unit in units:
+            print(unit)
         return 0
 
     return 2

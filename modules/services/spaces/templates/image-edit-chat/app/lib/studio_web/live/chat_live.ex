@@ -2,13 +2,13 @@ defmodule StudioWeb.ChatLive do
   @moduledoc """
   Gemini-style mobile-first LiveView chat interface for image generation and editing.
 
-  Coordinates `Studio.ThreadStore`, `Studio.Presets`, `Studio.JobRunner`, and
-  `Studio.Downloader` over `Phoenix.PubSub`.
+  Coordinates `Studio.ThreadStore`, `Studio.ModelCatalog`, `Studio.Media`,
+  `Studio.JobRunner`, and `Studio.Downloader` over `Phoenix.PubSub`.
   """
 
   use StudioWeb, :live_view
 
-  alias Studio.{Downloader, JobRunner, MediaPath, Presets, ThreadStore}
+  alias Studio.{Downloader, JobRunner, Media, ModelCatalog, ThreadStore}
 
   @resolution_options [
     {"Auto (match input aspect)", "auto"},
@@ -48,10 +48,10 @@ defmodule StudioWeb.ChatLive do
   @impl true
   def mount(_params, _session, socket) do
     cfg = runtime_config()
-    presets = Presets.list(data_dir: cfg.data_dir)
-    selected_name = Presets.last_preset(data_dir: cfg.data_dir)
+    presets = ModelCatalog.list(data_dir: cfg.data_dir)
+    selected_name = ModelCatalog.last_preset(data_dir: cfg.data_dir)
     selected_preset = find_preset(presets, selected_name)
-    defaults = Presets.default_params(selected_preset || %{})
+    defaults = ModelCatalog.default_params(selected_preset || %{})
 
     if connected?(socket) do
       Phoenix.PubSub.subscribe(cfg.pubsub, cfg.job_global_topic)
@@ -350,7 +350,7 @@ defmodule StudioWeb.ChatLive do
   end
 
   def handle_event("edit_this", %{"image" => image}, socket) do
-    case MediaPath.resolve_safe(socket.assigns.cfg.data_dir, image) do
+    case Media.resolve_safe(socket.assigns.cfg.data_dir, image) do
       {:ok, _abs_path} ->
         {:noreply,
          assign(socket,
@@ -455,7 +455,7 @@ defmodule StudioWeb.ChatLive do
   end
 
   def handle_event("pre_download", %{"preset" => name}, socket) do
-    case Presets.get(name, data_dir: socket.assigns.cfg.data_dir) do
+    case ModelCatalog.get(name, data_dir: socket.assigns.cfg.data_dir) do
       nil ->
         {:noreply, assign(socket, model_status_error: "Unknown preset.")}
 
@@ -487,9 +487,9 @@ defmodule StudioWeb.ChatLive do
   def handle_event("save_custom_preset", params, socket) do
     cfg = socket.assigns.cfg
 
-    case Presets.save_custom(params, data_dir: cfg.data_dir) do
+    case ModelCatalog.save_custom(params, data_dir: cfg.data_dir) do
       {:ok, preset} ->
-        presets = Presets.list(data_dir: cfg.data_dir)
+        presets = ModelCatalog.list(data_dir: cfg.data_dir)
 
         socket =
           socket
@@ -591,9 +591,15 @@ defmodule StudioWeb.ChatLive do
 
   defp handle_upload_progress(:reference_image, entry, socket) do
     if entry.done? do
+      cfg = socket.assigns.cfg
+
       result =
         consume_uploaded_entry(socket, entry, fn %{path: tmp_path} ->
-          {:ok, run_image_prep(tmp_path, socket.assigns.cfg)}
+          {:ok,
+           Media.prepare_upload(cfg.data_dir, tmp_path,
+             python_bin: cfg.python_bin,
+             image_prep_script: cfg.image_prep_script
+           )}
         end)
 
       case result do
@@ -613,43 +619,6 @@ defmodule StudioWeb.ChatLive do
     else
       {:noreply, socket}
     end
-  end
-
-  defp run_image_prep(src_path, cfg) do
-    uploads_dir = Path.join(cfg.data_dir, "uploads")
-    File.mkdir_p!(uploads_dir)
-    stamp = DateTime.utc_now() |> Calendar.strftime("%Y%m%dT%H%M%SZ")
-    rand = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
-    filename = "upload_#{stamp}_#{rand}.png"
-    dst_path = Path.join(uploads_dir, filename)
-
-    case System.cmd(cfg.python_bin, [cfg.image_prep_script, src_path, dst_path],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        case Jason.decode(String.trim(output)) do
-          {:ok, %{"width" => w, "height" => h, "suggested_width" => sw, "suggested_height" => sh}} ->
-            {:ok,
-             %{
-               path: "uploads/#{filename}",
-               width: w,
-               height: h,
-               suggested_width: sw,
-               suggested_height: sh
-             }}
-
-          _ ->
-            File.rm(dst_path)
-            {:error, "Invalid response from image_prep.py"}
-        end
-
-      {output, _code} ->
-        File.rm(dst_path)
-        {:error, "Unsupported or invalid image: #{String.trim(output)}"}
-    end
-  rescue
-    err ->
-      {:error, "Image processing failed: #{Exception.message(err)}"}
   end
 
   # Core actions
@@ -721,36 +690,24 @@ defmodule StudioWeb.ChatLive do
   end
 
   defp put_ref_attrs(attrs, assigns) do
-    preset_mode = preset_mode(assigns.selected_preset)
-
-    cond do
-      preset_mode == "t2i" ->
-        Map.put(attrs, "detach", true)
-
-      assigns.attached_upload ->
-        Map.put(attrs, "input_image", assigns.attached_upload.path)
-
-      is_binary(assigns.branch_image) ->
-        Map.put(attrs, "branch_image", assigns.branch_image)
-
-      assigns.detach ->
-        Map.put(attrs, "detach", true)
-
-      true ->
-        attrs
+    case effective_ref(assigns) do
+      {:upload, path} -> Map.put(attrs, "input_image", path)
+      {:branch, path} -> Map.put(attrs, "branch_image", path)
+      {:chain, _path} -> attrs
+      {:none, nil} -> Map.put(attrs, "detach", true)
     end
   end
 
   defp apply_preset(socket, name) do
     cfg = socket.assigns.cfg
 
-    case Presets.get(name, data_dir: cfg.data_dir) do
+    case ModelCatalog.get(name, data_dir: cfg.data_dir) do
       nil ->
         {:noreply, socket}
 
       preset ->
-        _ = Presets.put_last_preset(name, data_dir: cfg.data_dir)
-        defaults = Presets.default_params(preset)
+        _ = ModelCatalog.put_last_preset(name, data_dir: cfg.data_dir)
+        defaults = ModelCatalog.default_params(preset)
         is_t2i = preset["mode"] == "t2i"
 
         socket =
@@ -887,7 +844,10 @@ defmodule StudioWeb.ChatLive do
           true ->
             case effective_ref(assigns) do
               {source, rel} when source in [:chain, :branch] and is_binary(rel) ->
-                resolve_ref_dimensions(assigns.cfg, rel)
+                Media.resolve_dimensions(assigns.cfg.data_dir, rel,
+                  python_bin: assigns.cfg.python_bin,
+                  image_prep_script: assigns.cfg.image_prep_script
+                )
 
               _ ->
                 {768, 768}
@@ -911,90 +871,15 @@ defmodule StudioWeb.ChatLive do
     end
   end
 
-  defp resolve_ref_dimensions(cfg, rel) do
-    case MediaPath.resolve_safe(cfg.data_dir, rel) do
-      {:ok, abs_path} ->
-        case read_sidecar_dimensions(rel, abs_path) do
-          {:ok, dims} -> dims
-          :error -> probe_image_dimensions(cfg, abs_path)
-        end
-
-      {:error, _} ->
-        {768, 768}
-    end
-  end
-
-  defp read_sidecar_dimensions("outputs/" <> _, abs_path) do
-    sidecar = Path.rootname(abs_path) <> ".json"
-
-    with {:ok, raw} <- File.read(sidecar),
-         {:ok, %{"width" => w, "height" => h}} <- Jason.decode(raw),
-         true <- is_integer(w) and w > 0 and is_integer(h) and h > 0 do
-      {:ok, {w, h}}
-    else
-      _ -> :error
-    end
-  end
-
-  defp read_sidecar_dimensions(_rel, _abs_path), do: :error
-
-  defp probe_image_dimensions(cfg, abs_path) do
-    py = """
-    import json, os, sys
-    from PIL import Image, ImageOps
-    script_dir = os.path.dirname(os.path.abspath(sys.argv[1]))
-    sys.path.insert(0, script_dir)
-    import image_prep
-    with Image.open(sys.argv[2]) as img:
-        w, h = ImageOps.exif_transpose(img).size
-    sw, sh = image_prep.suggest_dimensions(w, h, max_side=1024, min_side=256, multiple=16)
-    print(json.dumps({"width": sw, "height": sh}))
-    """
-
-    case System.cmd(cfg.python_bin, ["-c", py, cfg.image_prep_script, abs_path],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        case Jason.decode(String.trim(output)) do
-          {:ok, %{"width" => w, "height" => h}}
-          when is_integer(w) and is_integer(h) and w > 0 and h > 0 ->
-            {w, h}
-
-          _ ->
-            {768, 768}
-        end
-
-      _ ->
-        {768, 768}
-    end
-  rescue
-    _ -> {768, 768}
-  end
-
   # View helpers
 
   def effective_ref(assigns) do
-    mode = preset_mode(assigns.selected_preset)
-
-    cond do
-      mode == "t2i" ->
-        {:none, nil}
-
-      assigns.attached_upload ->
-        {:upload, assigns.attached_upload.path}
-
-      is_binary(assigns.branch_image) ->
-        {:branch, assigns.branch_image}
-
-      assigns.detach ->
-        {:none, nil}
-
-      assigns.thread && ThreadStore.latest_output_image(assigns.thread) ->
-        {:chain, ThreadStore.latest_output_image(assigns.thread)}
-
-      true ->
-        {:none, nil}
-    end
+    ThreadStore.resolve_reference(assigns.thread, %{
+      mode: preset_mode(assigns.selected_preset),
+      detach: assigns.detach,
+      input_image: assigns.attached_upload && assigns.attached_upload.path,
+      branch_image: assigns.branch_image
+    })
   end
 
   def pending_upload?(assigns) do
@@ -1024,6 +909,16 @@ defmodule StudioWeb.ChatLive do
   def media_url(rel) when is_binary(rel), do: "/media/" <> String.trim_leading(rel, "/")
 
   def ref_badge_label(messages, user_msg) do
+    case user_msg["ref_source"] do
+      "upload" -> "attached"
+      "chain" -> "editing previous"
+      "branch" -> "branched"
+      "none" -> nil
+      _ -> legacy_ref_badge_label(messages, user_msg)
+    end
+  end
+
+  defp legacy_ref_badge_label(messages, user_msg) do
     cond do
       is_binary(user_msg["input_image"]) ->
         "attached"
@@ -1208,7 +1103,7 @@ defmodule StudioWeb.ChatLive do
   def upload_error_to_string(:not_accepted), do: "Unsupported file type. Choose a PNG, JPG, or WebP image."
   def upload_error_to_string(other), do: "Upload error: #{inspect(other)}"
 
-  def preset_slug(preset), do: Presets.slug(preset)
+  def preset_slug(preset), do: ModelCatalog.slug(preset)
 
   def lightbox_message(messages, id) when is_binary(id) do
     Enum.find(messages, fn m -> m["id"] == id end)
@@ -1219,7 +1114,8 @@ defmodule StudioWeb.ChatLive do
   # Config & safe wrappers
 
   defp runtime_config do
-    scripts_dir = Application.get_env(:studio, :scripts_dir, Path.expand("../../scripts", __DIR__))
+    scripts_dir =
+      Application.get_env(:studio, :scripts_dir) || Path.expand("../../../../scripts", __DIR__)
 
     %{
       data_dir: Application.fetch_env!(:studio, :data_dir),

@@ -1,7 +1,7 @@
 defmodule Studio.JobRunnerTest do
   use ExUnit.Case, async: true
 
-  alias Studio.{Downloader, JobRunner, Presets, ThreadStore}
+  alias Studio.{Downloader, HfBridge, JobRunner, ModelCatalog, ThreadStore}
 
   # 1x1 valid PNG bytes
   @tiny_png Base.decode64!(
@@ -35,23 +35,21 @@ defmodule Studio.JobRunnerTest do
   end
 
   defp write_recipe!(tmp, preset_name) do
-    slug = Presets.slug(preset_name)
-    path = Path.join([tmp, "sd-models", "recipes", "#{slug}.json"])
+    path = ModelCatalog.recipe_path(Path.join(tmp, "sd-models"), preset_name)
+    File.mkdir_p!(Path.dirname(path))
     File.write!(path, Jason.encode!(%{"schema_version" => 1, "name" => preset_name}))
     path
   end
 
-  defp start_fake_downloader(dl_name, dl_topic, tmp, script_body) do
-    fake_script = Path.join(tmp, "fake_dl_#{System.unique_integer([:positive])}.py")
-    File.write!(fake_script, script_body)
-
+  defp start_fake_downloader(dl_name, dl_topic, tmp, bridge_opts \\ []) do
     start_supervised!(
       {Downloader,
        name: dl_name,
        data_dir: tmp,
        hf_home: Path.join(tmp, "hf"),
-       python_bin: System.find_executable("python3"),
-       script_path: fake_script,
+       sd_model_dir: Path.join(tmp, "sd-models"),
+       hf_bridge: HfBridge.Fake,
+       hf_bridge_opts: bridge_opts,
        sd_client_opts: [
          base_url: "http://sd.test:8368",
          plug: fn c -> Req.Test.json(c, %{"ok" => true}) end,
@@ -68,13 +66,14 @@ defmodule Studio.JobRunnerTest do
     dl_topic: dl_topic,
     sd_topic: sd_topic
   } do
-    start_fake_downloader(dl, dl_topic, tmp, "print('ok')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
     runner = :"runner_#{System.unique_integer([:positive])}"
 
     start_supervised!(
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -98,9 +97,9 @@ defmodule Studio.JobRunnerTest do
     dl_topic: dl_topic,
     sd_topic: sd_topic
   } do
-    preset_name = Presets.default_preset_name()
+    preset_name = ModelCatalog.default_preset_name()
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     test_pid = self()
     poll_count = :atomics.new(1, [])
@@ -134,6 +133,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -205,16 +205,39 @@ defmodule Studio.JobRunnerTest do
     sd_topic: sd_topic
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
-    slug = Presets.slug(preset_name)
-    recipe_path = Path.join([tmp, "sd-models", "recipes", "#{slug}.json"])
+    slug = ModelCatalog.slug(preset_name)
+    recipe_path = ModelCatalog.recipe_path(Path.join(tmp, "sd-models"), slug)
 
-    start_fake_downloader(dl, dl_topic, tmp, """
-    import json
-    from pathlib import Path
-    print(json.dumps({"event": "progress", "slot": "diffusion_model", "repo_id": "city96/FLUX.1-schnell-gguf", "file": "model.gguf", "bytes": 50, "total": 100, "rate": 1048576.0}), flush=True)
-    Path(#{inspect(recipe_path)}).write_text(json.dumps({"schema_version": 1, "name": #{inspect(preset_name)}}))
-    print(json.dumps({"event": "done", "slug": #{inspect(slug)}, "recipe_path": #{inspect(recipe_path)}, "files": {}}), flush=True)
-    """)
+    start_fake_downloader(dl, dl_topic, tmp,
+      on_fetch: fn _preset, _handle, emit, _opts ->
+        emit.(
+          {:event,
+           %{
+             "event" => "progress",
+             "slot" => "diffusion_model",
+             "repo_id" => "city96/FLUX.1-schnell-gguf",
+             "file" => "model.gguf",
+             "bytes" => 50,
+             "total" => 100,
+             "rate" => 1_048_576.0
+           }}
+        )
+
+        File.write!(recipe_path, Jason.encode!(%{"schema_version" => 1, "name" => preset_name}))
+
+        emit.(
+          {:event,
+           %{
+             "event" => "done",
+             "slug" => slug,
+             "recipe_path" => recipe_path,
+             "files" => %{}
+           }}
+        )
+
+        emit.({:exit, 0})
+      end
+    )
 
     plug = fn conn ->
       case {conn.method, conn.request_path} do
@@ -232,6 +255,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -262,7 +286,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     test_pid = self()
     job_seq = :atomics.new(1, [])
@@ -288,6 +312,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -331,7 +356,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     test_pid = self()
 
@@ -355,6 +380,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -384,7 +410,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     test_pid = self()
     attempt = :atomics.new(1, [])
@@ -411,6 +437,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -422,12 +449,14 @@ defmodule Studio.JobRunnerTest do
     {:ok, thread} = ThreadStore.create_thread(store)
     Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thread["id"]))
 
-    assert {:ok, %{assistant_message: failed_msg}} =
+    assert {:ok, %{user_message: u1, assistant_message: failed_msg}} =
              JobRunner.enqueue(runner, thread["id"], %{
                "prompt" => "retry me",
                "preset" => preset_name,
                "params" => %{"seed" => 777}
              })
+
+    assert u1["ref_source"] == "none"
 
     assert_receive {:attempt, 1, body1}, 1000
     assert_receive {:job_update, _, %{"status" => "error", "error" => "boom"}}, 1500
@@ -446,9 +475,9 @@ defmodule Studio.JobRunnerTest do
     dl_topic: dl_topic,
     sd_topic: sd_topic
   } do
-    preset_name = Presets.default_preset_name()
+    preset_name = ModelCatalog.default_preset_name()
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     secret = Path.join(tmp, "threads/secret.txt")
     File.write!(secret, "must-not-leak")
@@ -473,6 +502,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -484,15 +514,18 @@ defmodule Studio.JobRunnerTest do
     {:ok, thread} = ThreadStore.create_thread(store)
     Phoenix.PubSub.subscribe(Studio.PubSub, JobRunner.topic(thread["id"]))
 
-    assert {:ok, _} =
+    assert {:ok, %{user_message: safe_u}} =
              JobRunner.enqueue(runner, thread["id"], %{
                "prompt" => "try traversal",
                "preset" => preset_name,
                "input_image" => "uploads/../threads/secret.txt"
              })
 
+    assert safe_u["ref_source"] == "upload"
+
     assert_receive {:submitted, body}, 1000
     refute Map.has_key?(body, "ref_images")
+    refute Map.has_key?(body, "model_args")
     assert_receive {:job_update, _, %{"status" => "done"}}, 1500
   end
 
@@ -505,7 +538,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     outside = Path.join(System.tmp_dir!(), "studio_jr_outside_#{System.unique_integer([:positive])}.png")
     File.write!(outside, @tiny_png)
@@ -542,6 +575,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        allowed_output_dirs: [extra_dir],
        thread_store: store,
        downloader: dl,
@@ -588,7 +622,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     plug = fn conn ->
       case {conn.method, conn.request_path} do
@@ -606,6 +640,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -652,7 +687,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     gate = :atomics.new(1, [])
 
@@ -676,6 +711,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -707,7 +743,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     poll_count = :atomics.new(1, [])
 
@@ -751,6 +787,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -790,7 +827,7 @@ defmodule Studio.JobRunnerTest do
   } do
     preset_name = "FLUX.1-schnell (Q4_K_S, Fast 4-Step T2I)"
     write_recipe!(tmp, preset_name)
-    start_fake_downloader(dl, dl_topic, tmp, "print('unused')\n")
+    start_fake_downloader(dl, dl_topic, tmp)
 
     plug = fn conn ->
       case {conn.method, conn.request_path} do
@@ -812,6 +849,7 @@ defmodule Studio.JobRunnerTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,

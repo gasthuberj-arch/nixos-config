@@ -116,6 +116,50 @@ class ImagePrepTests(unittest.TestCase):
                     self.assertEqual(result["suggested_width"] % 16, 0)
                     self.assertEqual(result["suggested_height"] % 16, 0)
 
+    def test_probe_mode_reads_exif_transposed_dimensions_and_handles_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "rotated_large.jpg"
+
+            img = Image.new("RGB", (2048, 1024), color=(10, 20, 30))
+            exif = Image.Exif()
+            exif[274] = 6  # Rotate 90 CW -> 1024x2048 -> suggested 512x1024
+            img.save(src, format="JPEG", exif=exif.tobytes())
+
+            proc = subprocess.run(
+                [sys.executable, str(IMAGE_PREP), "--probe", str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertEqual(
+                result,
+                {
+                    "width": 1024,
+                    "height": 2048,
+                    "suggested_width": 512,
+                    "suggested_height": 1024,
+                },
+            )
+
+            missing = subprocess.run(
+                [sys.executable, str(IMAGE_PREP), "--probe", str(tmp_path / "missing.png")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(missing.returncode, 1)
+
+            bad_usage = subprocess.run(
+                [sys.executable, str(IMAGE_PREP), "--probe"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_usage.returncode, 2)
+
 
 class HfFetchTests(unittest.TestCase):
     def setUp(self) -> None:

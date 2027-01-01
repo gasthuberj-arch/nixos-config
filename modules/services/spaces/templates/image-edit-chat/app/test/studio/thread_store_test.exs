@@ -77,15 +77,17 @@ defmodule Studio.ThreadStoreTest do
     {:ok, t} = ThreadStore.create_thread(store)
 
     # No messages -> T2I (nil)
-    assert ThreadStore.resolve_reference(store, t["id"], %{}) == {:none, nil}
+    assert ThreadStore.resolve_reference(t, %{}) == {:none, nil}
 
     {:ok, t} =
       ThreadStore.append_user_message(store, t["id"], %{
         "prompt" => "make a cat",
-        "input_image" => "uploads/cat.png"
+        "input_image" => "uploads/cat.png",
+        "ref_source" => "upload"
       })
 
     [u1] = t["messages"]
+    assert u1["ref_source"] == "upload"
 
     {:ok, a1} =
       ThreadStore.append_assistant_message(store, t["id"], %{
@@ -100,36 +102,42 @@ defmodule Studio.ThreadStoreTest do
         "output_image" => "outputs/cat_v1.png"
       })
 
+    {:ok, t} = ThreadStore.get_thread(store, t["id"])
+
     # Auto-chain latest completed output
-    assert ThreadStore.resolve_reference(store, t["id"], %{mode: "edit"}) ==
+    assert ThreadStore.resolve_reference(t, %{mode: "edit"}) ==
              {:chain, "outputs/cat_v1.png"}
 
     # Explicit branch overrides auto-chain
-    assert ThreadStore.resolve_reference(store, t["id"], %{
+    assert ThreadStore.resolve_reference(t, %{
              mode: "both",
              branch_image: "outputs/cat_v0.png"
            }) == {:branch, "outputs/cat_v0.png"}
 
     # Fresh attachment overrides branch and auto-chain
-    assert ThreadStore.resolve_reference(store, t["id"], %{
+    assert ThreadStore.resolve_reference(t, %{
              mode: "both",
              input_image: "uploads/new.png",
              branch_image: "outputs/cat_v0.png"
            }) == {:upload, "uploads/new.png"}
 
     # Explicit detach forces T2I
-    assert ThreadStore.resolve_reference(store, t["id"], %{
+    assert ThreadStore.resolve_reference(t, %{
              mode: "both",
              detach: true,
              input_image: "uploads/new.png"
            }) == {:none, nil}
 
     # T2I-only preset forces nil even if images exist
-    assert ThreadStore.resolve_reference(store, t["id"], %{
+    assert ThreadStore.resolve_reference(t, %{
              mode: "t2i",
              input_image: "uploads/new.png",
              branch_image: "outputs/cat_v0.png"
            }) == {:none, nil}
+
+    # nil thread handles pure T2I and explicit upload/branch cleanly
+    assert ThreadStore.resolve_reference(nil, %{}) == {:none, nil}
+    assert ThreadStore.resolve_reference(nil, %{input_image: "uploads/x.png"}) == {:upload, "uploads/x.png"}
   end
 
   test "reconciles in-flight assistant messages to error on startup", %{data_dir: data_dir} do

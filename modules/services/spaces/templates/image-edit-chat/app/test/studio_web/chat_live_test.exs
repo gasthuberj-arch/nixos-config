@@ -1,7 +1,7 @@
 defmodule StudioWeb.ChatLiveTest do
   use StudioWeb.ConnCase, async: false
 
-  alias Studio.{Downloader, JobRunner, Presets, ThreadStore}
+  alias Studio.{Downloader, HfBridge, JobRunner, ModelCatalog, ThreadStore}
 
   @tiny_png Base.decode64!(
               "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -25,46 +25,49 @@ defmodule StudioWeb.ChatLiveTest do
     sd_topic = "lv_sd_topic_#{id}"
     job_global_topic = JobRunner.global_topic()
 
-    fake_script = Path.join(tmp, "fake_hf_fetch.py")
-
-    File.write!(fake_script, """
-    import json, sys, time
-    args = sys.argv[1:]
-    if "--status" in args:
-        idx = args.index("--status")
-        presets = json.load(open(args[idx + 1]))
-        if isinstance(presets, dict):
-            presets = [presets]
-        summaries = []
-        for p in presets:
+    bridge_opts = [
+      check_status: fn presets ->
+        statuses =
+          Map.new(presets, fn p ->
             name = p["name"]
-            slug = "".join(ch if ch.isalnum() else "-" for ch in name.lower()).strip("-")
-            while "--" in slug:
-                slug = slug.replace("--", "-")
-            repo = p.get("model_repo", "")
-            hit = "Ideogram" in repo
-            print(json.dumps({
-                "event": "cache",
-                "preset": slug,
-                "slot": "diffusion_model",
-                "repo_id": repo,
-                "file": p.get("model_file", "model.gguf"),
-                "hit": hit,
-                "bytes": 5410000000 if hit else 0,
-                "partial_bytes": 0 if hit else 123456789
-            }))
-            summaries.append({"slug": slug, "name": name, "cached": hit})
-        print(json.dumps({"event": "done", "presets": summaries}))
-    elif "--fetch" in args:
-        idx = args.index("--fetch")
-        p = json.load(open(args[idx + 1]))
-        slug = "".join(ch if ch.isalnum() else "-" for ch in p["name"].lower()).strip("-")
-        while "--" in slug:
-            slug = slug.replace("--", "-")
-        print(json.dumps({"event": "progress", "slot": "diffusion_model", "repo_id": p.get("model_repo", ""), "file": "model.gguf", "bytes": 64, "total": 100, "rate": 12687769.6}), flush=True)
-        time.sleep(0.3)
-        print(json.dumps({"event": "done", "slug": slug, "recipe_path": "", "files": {}}), flush=True)
-    """)
+            slug = ModelCatalog.slug(name)
+            repo = p["model_repo"] || ""
+            hit = String.contains?(repo, "Ideogram")
+
+            {slug,
+             %{
+               slug: slug,
+               name: name,
+               cached: hit,
+               components: [
+                 %{
+                   slot: "diffusion_model",
+                   repo_id: repo,
+                   file: p["model_file"] || "model.gguf",
+                   hit: hit,
+                   bytes: if(hit, do: 5_410_000_000, else: 0),
+                   partial_bytes: if(hit, do: 0, else: 123_456_789)
+                 }
+               ]
+             }}
+          end)
+
+        {:ok, statuses}
+      end,
+      hold: true,
+      fetch_events: [
+        {:event,
+         %{
+           "event" => "progress",
+           "slot" => "diffusion_model",
+           "repo_id" => "silveroxides/Chroma-GGUF",
+           "file" => "model.gguf",
+           "bytes" => 64,
+           "total" => 100,
+           "rate" => 12_687_769.6
+         }}
+      ]
+    ]
 
     start_supervised!({ThreadStore, name: store, data_dir: tmp})
 
@@ -73,8 +76,9 @@ defmodule StudioWeb.ChatLiveTest do
        name: dl,
        data_dir: tmp,
        hf_home: hf_home,
-       python_bin: System.find_executable("python3"),
-       script_path: fake_script,
+       sd_model_dir: Path.join(tmp, "sd-models"),
+       hf_bridge: HfBridge.Fake,
+       hf_bridge_opts: bridge_opts,
        sd_client_opts: [
          base_url: "http://sd.test:8368",
          plug: fn c -> Req.Test.json(c, %{"ok" => true}) end,
@@ -124,6 +128,7 @@ defmodule StudioWeb.ChatLiveTest do
       {JobRunner,
        name: runner,
        data_dir: tmp,
+       sd_model_dir: Path.join(tmp, "sd-models"),
        thread_store: store,
        downloader: dl,
        downloader_topic: dl_topic,
@@ -170,8 +175,8 @@ defmodule StudioWeb.ChatLiveTest do
   end
 
   defp write_recipe!(tmp, preset_name) do
-    slug = Presets.slug(preset_name)
-    path = Path.join([tmp, "sd-models", "recipes", "#{slug}.json"])
+    path = ModelCatalog.recipe_path(Path.join(tmp, "sd-models"), preset_name)
+    File.mkdir_p!(Path.dirname(path))
     File.write!(path, Jason.encode!(%{"schema_version" => 1, "name" => preset_name}))
     path
   end
@@ -278,7 +283,7 @@ defmodule StudioWeb.ChatLiveTest do
       tmp: tmp,
       store: store
     } do
-      write_recipe!(tmp, Presets.default_preset_name())
+      write_recipe!(tmp, ModelCatalog.default_preset_name())
       {:ok, view, _html} = live(conn, ~p"/")
 
       # Turn 1: T2I from fresh thread
@@ -352,6 +357,7 @@ defmodule StudioWeb.ChatLiveTest do
       {:ok, thr3} = ThreadStore.get_thread(store, thr_id)
       user3 = thr3["messages"] |> Enum.filter(&(&1["role"] == "user")) |> List.last()
       assert user3["parent_image"] == out1
+      assert user3["ref_source"] == "branch"
       assert render(view) =~ "branched"
 
       # Turn 4: detach chip forces pure T2I
@@ -370,6 +376,7 @@ defmodule StudioWeb.ChatLiveTest do
       user4 = thr4["messages"] |> Enum.filter(&(&1["role"] == "user")) |> List.last()
       assert is_nil(user4["parent_image"])
       assert is_nil(user4["input_image"])
+      assert user4["ref_source"] == "none"
     end
 
     test "regenerate creates a new turn with same prompt and fresh seed", %{
@@ -377,11 +384,11 @@ defmodule StudioWeb.ChatLiveTest do
       tmp: tmp,
       store: store
     } do
-      write_recipe!(tmp, Presets.default_preset_name())
+      write_recipe!(tmp, ModelCatalog.default_preset_name())
       {:ok, thr} = ThreadStore.create_thread(store)
       {:ok, thr} = ThreadStore.append_user_message(store, thr["id"], %{
         "prompt" => "mountain lake",
-        "preset" => Presets.default_preset_name(),
+        "preset" => ModelCatalog.default_preset_name(),
         "params" => %{"width" => 768, "height" => 768, "steps" => 3, "cfg_scale" => 1.0, "guidance" => 0.0, "seed" => 12345}
       })
       user_msg = List.last(thr["messages"])
@@ -411,7 +418,7 @@ defmodule StudioWeb.ChatLiveTest do
       store: store,
       poll_gate: poll_gate
     } do
-      write_recipe!(tmp, Presets.default_preset_name())
+      write_recipe!(tmp, ModelCatalog.default_preset_name())
       :ets.insert(poll_gate, {:mode, :error})
 
       {:ok, thr} = ThreadStore.create_thread(store)
@@ -505,7 +512,7 @@ defmodule StudioWeb.ChatLiveTest do
       store: store,
       poll_gate: poll_gate
     } do
-      write_recipe!(tmp, Presets.default_preset_name())
+      write_recipe!(tmp, ModelCatalog.default_preset_name())
       :ets.insert(poll_gate, {:mode, :hold})
 
       {:ok, thr_a} = ThreadStore.create_thread(store, "Thread A")
@@ -556,7 +563,7 @@ defmodule StudioWeb.ChatLiveTest do
       {:ok, thr} = ThreadStore.create_thread(store)
       {:ok, thr} = ThreadStore.append_user_message(store, thr["id"], %{
         "prompt" => "cyberpunk alley",
-        "preset" => Presets.default_preset_name(),
+        "preset" => ModelCatalog.default_preset_name(),
         "params" => %{"width" => 768, "height" => 768, "steps" => 3, "cfg_scale" => 1.0, "guidance" => 0.0, "seed" => -1}
       })
       user_msg = List.last(thr["messages"])
@@ -633,7 +640,7 @@ defmodule StudioWeb.ChatLiveTest do
       settings_html = render(view)
       assert settings_html =~ ~s(value="20")
       assert settings_html =~ ~s(value="2.5")
-      assert Presets.last_preset(data_dir: tmp) == "FLUX.1-Kontext-dev (Q4_K_S, Instruction Edit)"
+      assert ModelCatalog.last_preset(data_dir: tmp) == "FLUX.1-Kontext-dev (Q4_K_S, Instruction Edit)"
 
       # Enter HF token and verify it is NOT echoed into rendered HTML or written to disk
       token_val = ["hf", "demo", "mem", "only", "12345"] |> Enum.join("_")
@@ -707,7 +714,7 @@ defmodule StudioWeb.ChatLiveTest do
 
       assert render(view) =~ "My Custom Lab Preset"
       assert File.regular?(Path.join(tmp, "presets.json"))
-      saved = Presets.get("My Custom Lab Preset", data_dir: tmp)
+      saved = ModelCatalog.get("My Custom Lab Preset", data_dir: tmp)
       assert saved["steps"] == 15
       assert saved["clip_l_repo"] == "example/clip"
       assert saved["clip_l_file"] == "clip_l.safetensors"
@@ -732,7 +739,7 @@ defmodule StudioWeb.ChatLiveTest do
 
       statuses = :sys.get_state(view.pid).socket.assigns.model_statuses
       assert is_map(statuses)
-      assert Map.has_key?(statuses, Presets.slug(Presets.default_preset_name()))
+      assert Map.has_key?(statuses, ModelCatalog.slug(ModelCatalog.default_preset_name()))
     end
   end
 
@@ -742,7 +749,7 @@ defmodule StudioWeb.ChatLiveTest do
       tmp: tmp,
       store: store
     } do
-      write_recipe!(tmp, Presets.default_preset_name())
+      write_recipe!(tmp, ModelCatalog.default_preset_name())
 
       # Case 1: output with sidecar 832x1216
       out_sidecar = "outputs/with_sidecar.png"
@@ -795,7 +802,7 @@ defmodule StudioWeb.ChatLiveTest do
       conn: conn,
       tmp: tmp
     } do
-      write_recipe!(tmp, Presets.default_preset_name())
+      write_recipe!(tmp, ModelCatalog.default_preset_name())
       src_jpg = Path.join(tmp, "rotated.jpg")
       content = make_exif_rotated_jpeg!(src_jpg, 800, 400)
 

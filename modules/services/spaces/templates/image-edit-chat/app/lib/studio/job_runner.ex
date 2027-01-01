@@ -15,7 +15,7 @@ defmodule Studio.JobRunner do
   use GenServer
   require Logger
 
-  alias Studio.{AtomicFile, Downloader, MediaPath, Presets, SdClient, SdServer, ThreadStore}
+  alias Studio.{Downloader, Media, ModelCatalog, SdClient, SdServer, ThreadStore}
 
   @global_topic "jobs"
   @max_seed 2_147_483_647
@@ -154,12 +154,7 @@ defmodule Studio.JobRunner do
       base_params = user_msg["params"] || %{}
       params = if seed_mode == :new_seed, do: Map.put(base_params, "seed", -1), else: base_params
 
-      ref_attr =
-        cond do
-          is_binary(user_msg["input_image"]) -> %{"input_image" => user_msg["input_image"]}
-          is_binary(user_msg["parent_image"]) -> %{"branch_image" => user_msg["parent_image"]}
-          true -> %{"detach" => true}
-        end
+      ref_attr = retry_ref_attr(user_msg)
 
       attrs =
         %{
@@ -306,9 +301,9 @@ defmodule Studio.JobRunner do
 
       true ->
         preset_name =
-          blank_to_nil(attrs["preset"]) || Presets.last_preset(data_dir: state.data_dir)
+          blank_to_nil(attrs["preset"]) || ModelCatalog.last_preset(data_dir: state.data_dir)
 
-        case Presets.get(preset_name, data_dir: state.data_dir) do
+        case ModelCatalog.get(preset_name, data_dir: state.data_dir) do
           nil ->
             {:error, :unknown_preset}
 
@@ -318,70 +313,73 @@ defmodule Studio.JobRunner do
             input_image = blank_to_nil(attrs["input_image"])
             branch_image = blank_to_nil(attrs["branch_image"])
 
-            {_ref_source, ref_image} =
-              ThreadStore.resolve_reference(state.thread_store, thread_id, %{
-                mode: mode,
-                detach: detach,
-                input_image: input_image,
-                branch_image: branch_image
-              })
+            with {:ok, thread} <- ThreadStore.get_thread(state.thread_store, thread_id) do
+              {ref_source, ref_image} =
+                ThreadStore.resolve_reference(thread, %{
+                  mode: mode,
+                  detach: detach,
+                  input_image: input_image,
+                  branch_image: branch_image
+                })
 
-            if mode == "edit" and is_nil(ref_image) do
-              {:error, :reference_image_required}
-            else
-              parent_image = if is_nil(input_image), do: ref_image, else: nil
-              params = merge_params(preset, attrs["params"] || %{})
+              if mode == "edit" and is_nil(ref_image) do
+                {:error, :reference_image_required}
+              else
+                parent_image = if is_nil(input_image), do: ref_image, else: nil
+                params = merge_params(preset, attrs["params"] || %{})
 
-              with {:ok, thread_after_user} <-
-                     ThreadStore.append_user_message(state.thread_store, thread_id, %{
-                       "prompt" => attrs["prompt"] || "",
-                       "negative_prompt" => attrs["negative_prompt"] || "",
-                       "input_image" => input_image,
-                       "parent_image" => parent_image,
-                       "preset" => preset_name,
-                       "params" => params
-                     }),
-                   user_msg <- List.last(thread_after_user["messages"]),
-                   {:ok, asst_msg} <-
-                     ThreadStore.append_assistant_message(state.thread_store, thread_id, %{
-                       "reply_to" => user_msg["id"],
-                       "status" => "queued",
-                       "stage" => "queued",
-                       "progress" => 0,
-                       "preset" => preset_name
-                     }),
-                   {:ok, full_thread} <- ThreadStore.get_thread(state.thread_store, thread_id) do
-                job = %{
-                  thread_id: thread_id,
-                  user_id: user_msg["id"],
-                  assistant_id: asst_msg["id"],
-                  prompt: String.trim(to_string(attrs["prompt"] || "")),
-                  negative_prompt: String.trim(to_string(attrs["negative_prompt"] || "")),
-                  preset: preset,
-                  preset_name: preset_name,
-                  preset_slug: Presets.slug(preset),
-                  ref_image: ref_image,
-                  task: if(ref_image, do: "edit", else: "t2i"),
-                  params: params,
-                  hf_token: blank_to_nil(attrs["hf_token"]),
-                  stage: "queued",
-                  download_ref: nil,
-                  job_id: nil,
-                  seed: resolve_seed(params["seed"]),
-                  started_at: System.monotonic_time(:millisecond)
-                }
+                with {:ok, thread_after_user} <-
+                       ThreadStore.append_user_message(state.thread_store, thread_id, %{
+                         "prompt" => attrs["prompt"] || "",
+                         "negative_prompt" => attrs["negative_prompt"] || "",
+                         "input_image" => input_image,
+                         "parent_image" => parent_image,
+                         "ref_source" => Atom.to_string(ref_source),
+                         "preset" => preset_name,
+                         "params" => params
+                       }),
+                     user_msg <- List.last(thread_after_user["messages"]),
+                     {:ok, asst_msg} <-
+                       ThreadStore.append_assistant_message(state.thread_store, thread_id, %{
+                         "reply_to" => user_msg["id"],
+                         "status" => "queued",
+                         "stage" => "queued",
+                         "progress" => 0,
+                         "preset" => preset_name
+                       }),
+                     {:ok, full_thread} <- ThreadStore.get_thread(state.thread_store, thread_id) do
+                  job = %{
+                    thread_id: thread_id,
+                    user_id: user_msg["id"],
+                    assistant_id: asst_msg["id"],
+                    prompt: String.trim(to_string(attrs["prompt"] || "")),
+                    negative_prompt: String.trim(to_string(attrs["negative_prompt"] || "")),
+                    preset: preset,
+                    preset_name: preset_name,
+                    preset_slug: ModelCatalog.slug(preset),
+                    ref_image: ref_image,
+                    task: if(ref_image, do: "edit", else: "t2i"),
+                    params: params,
+                    hf_token: blank_to_nil(attrs["hf_token"]),
+                    stage: "queued",
+                    download_ref: nil,
+                    job_id: nil,
+                    seed: resolve_seed(params["seed"]),
+                    started_at: System.monotonic_time(:millisecond)
+                  }
 
-                broadcast_update(state, thread_id, asst_msg)
+                  broadcast_update(state, thread_id, asst_msg)
 
-                new_state = %{state | queue: :queue.in(job, state.queue)}
+                  new_state = %{state | queue: :queue.in(job, state.queue)}
 
-                reply = %{
-                  user_message: user_msg,
-                  assistant_message: asst_msg,
-                  thread: full_thread
-                }
+                  reply = %{
+                    user_message: user_msg,
+                    assistant_message: asst_msg,
+                    thread: full_thread
+                  }
 
-                {:ok, reply, new_state}
+                  {:ok, reply, new_state}
+                end
               end
             end
         end
@@ -397,7 +395,7 @@ defmodule Studio.JobRunner do
         job = %{job | started_at: System.monotonic_time(:millisecond)}
         state = %{state | queue: rest, active: job}
 
-        if recipe_ready?(state.sd_model_dir, job.preset_slug) do
+        if ModelCatalog.recipe_ready?(state.sd_model_dir, job.preset_slug) do
           submit_to_sd(state)
         else
           start_download(state)
@@ -595,12 +593,11 @@ defmodule Studio.JobRunner do
     preset = active.preset
 
     lora =
-      case blank_to_nil(preset["lora_file"]) do
+      case ModelCatalog.lora_path(preset) do
         nil ->
           nil
 
-        lora_file ->
-          safe_name = sanitize_filename(lora_file)
+        safe_name ->
           [%{"path" => safe_name, "multiplier" => preset["lora_scale"] || 1.0}]
       end
 
@@ -610,7 +607,7 @@ defmodule Studio.JobRunner do
           nil
 
         rel ->
-          with {:ok, abs} <- MediaPath.resolve_safe(data_dir, rel),
+          with {:ok, abs} <- Media.resolve_safe(data_dir, rel),
                {:ok, bytes} <- File.read(abs) do
             ["data:image/png;base64," <> Base.encode64(bytes)]
           else
@@ -632,22 +629,11 @@ defmodule Studio.JobRunner do
       "sampler" => params["sampler"] || preset["sampler"] || "euler",
       "seed" => active.seed,
       "lora" => lora,
-      "ref_images" => ref_images,
-      "model_args" => blank_to_nil(preset["extra_model_args"])
+      "ref_images" => ref_images
     }
   end
 
   defp save_output_with_sidecar(data_dir, active, png_bytes, elapsed_sec) do
-    outputs_dir = Path.join(data_dir, "outputs")
-    stamp = DateTime.utc_now() |> Calendar.strftime("%Y%m%dT%H%M%SZ")
-    stem = unique_output_stem(outputs_dir, "#{stamp}-#{active.seed}")
-    filename = "#{stem}.png"
-    rel_path = "outputs/#{filename}"
-    png_path = Path.join(outputs_dir, filename)
-    json_path = Path.join(outputs_dir, "#{stem}.json")
-
-    AtomicFile.write!(png_path, png_bytes)
-
     base_meta = %{
       "task" => active.task,
       "preset" => active.preset_name,
@@ -675,20 +661,7 @@ defmodule Studio.JobRunner do
           |> Map.put("lora_scale", active.preset["lora_scale"] || 1.0)
       end
 
-    AtomicFile.write_json!(json_path, meta)
-    rel_path
-  end
-
-  defp unique_output_stem(outputs_dir, base_stem, counter \\ 1) do
-    candidate = if counter == 1, do: base_stem, else: "#{base_stem}-#{counter}"
-    png_path = Path.join(outputs_dir, "#{candidate}.png")
-    json_path = Path.join(outputs_dir, "#{candidate}.json")
-
-    if File.exists?(png_path) or File.exists?(json_path) do
-      unique_output_stem(outputs_dir, base_stem, counter + 1)
-    else
-      candidate
-    end
+    Media.save_output(data_dir, png_bytes, meta, seed: active.seed)
   end
 
   defp extract_png_bytes(%{"result" => %{} = result}, allowed_dirs),
@@ -699,7 +672,7 @@ defmodule Studio.JobRunner do
   defp extract_png_bytes(%{"image" => img}, _allowed_dirs), do: decode_image_entry(img)
 
   defp extract_png_bytes(%{"output_path" => path}, allowed_dirs) when is_binary(path) do
-    case MediaPath.confine_to_dirs(path, allowed_dirs) do
+    case Media.confine_to_dirs(path, allowed_dirs) do
       {:ok, safe_path} -> File.read(safe_path)
       {:error, reason} -> {:error, reason}
     end
@@ -721,13 +694,9 @@ defmodule Studio.JobRunner do
 
   defp decode_base64(raw), do: Base.decode64(raw)
 
-  defp recipe_ready?(sd_model_dir, slug) do
-    File.regular?(Path.join([sd_model_dir, "recipes", "#{slug}.json"]))
-  end
-
   defp merge_params(preset, attrs) do
     a = stringify_keys(attrs)
-    defaults = Presets.default_params(preset)
+    defaults = ModelCatalog.default_params(preset)
 
     %{
       "width" => a["width"] || 768,
@@ -826,14 +795,27 @@ defmodule Studio.JobRunner do
 
   defp clear_poll_timer(state), do: state
 
-  defp sanitize_filename(filename) do
-    filename
-    |> Path.basename()
-    |> String.replace(~r/[^A-Za-z0-9._-]+/, "_")
-    |> String.trim("_.")
-    |> case do
-      "" -> "model"
-      clean -> clean
+  defp retry_ref_attr(user_msg) do
+    case user_msg["ref_source"] do
+      "upload" ->
+        if is_binary(user_msg["input_image"]),
+          do: %{"input_image" => user_msg["input_image"]},
+          else: %{"detach" => true}
+
+      source when source in ["branch", "chain"] ->
+        if is_binary(user_msg["parent_image"]),
+          do: %{"branch_image" => user_msg["parent_image"]},
+          else: %{"detach" => true}
+
+      "none" ->
+        %{"detach" => true}
+
+      _ ->
+        cond do
+          is_binary(user_msg["input_image"]) -> %{"input_image" => user_msg["input_image"]}
+          is_binary(user_msg["parent_image"]) -> %{"branch_image" => user_msg["parent_image"]}
+          true -> %{"detach" => true}
+        end
     end
   end
 

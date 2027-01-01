@@ -10,10 +10,11 @@ defmodule Studio.ThreadStore do
 
   use GenServer
 
-  alias Studio.AtomicFile
+  alias Studio.{AtomicFile, Media}
 
   @in_flight_statuses ~w(downloading queued loading sampling decoding)
   @valid_statuses @in_flight_statuses ++ ~w(done error cancelled)
+  @valid_ref_sources ~w(upload branch chain none)
   @default_title "New chat"
   @thread_id_re ~r/^[A-Za-z0-9_-]+$/
 
@@ -95,19 +96,43 @@ defmodule Studio.ThreadStore do
   end
 
   @doc """
-  Resolves the single reference image for the next turn in `thread_id`.
+  Resolves the single reference image for the next turn given a `thread` map
+  (or `nil`) and turn `attrs`.
 
   Priority:
   1. `detach: true` or `mode: "t2i"` -> `{:none, nil}`
   2. Fresh attachment (`input_image`) -> `{:upload, path}`
   3. Explicit branch (`branch_image`) -> `{:branch, path}`
-  4. Latest completed assistant output in thread -> `{:chain, path}`
+  4. Latest completed assistant output in `thread` -> `{:chain, path}`
   5. Otherwise -> `{:none, nil}`
   """
-  @spec resolve_reference(GenServer.server(), String.t() | nil, map()) ::
-          {ref_source(), String.t() | nil}
-  def resolve_reference(server \\ __MODULE__, thread_id, opts \\ %{}) do
-    GenServer.call(server, {:resolve_reference, thread_id, opts})
+  @spec resolve_reference(map() | nil, map()) :: {ref_source(), String.t() | nil}
+  def resolve_reference(thread, opts \\ %{}) do
+    opts = opts || %{}
+    detach = Map.get(opts, :detach) || Map.get(opts, "detach") || false
+    mode = (Map.get(opts, :mode) || Map.get(opts, "mode") || "both") |> to_string()
+    input_image = blank_to_nil(Map.get(opts, :input_image) || Map.get(opts, "input_image"))
+    branch_image = blank_to_nil(Map.get(opts, :branch_image) || Map.get(opts, "branch_image"))
+
+    cond do
+      detach or mode == "t2i" ->
+        {:none, nil}
+
+      is_binary(input_image) ->
+        {:upload, input_image}
+
+      is_binary(branch_image) ->
+        {:branch, branch_image}
+
+      is_map(thread) ->
+        case latest_output_image(thread) do
+          nil -> {:none, nil}
+          img -> {:chain, img}
+        end
+
+      true ->
+        {:none, nil}
+    end
   end
 
   @doc "Returns true if the thread has any assistant message in an in-flight status."
@@ -267,7 +292,7 @@ defmodule Studio.ThreadStore do
       |> referenced_media()
       |> Enum.uniq()
       |> Enum.reject(&MapSet.member?(remaining_refs, &1))
-      |> Enum.each(&delete_media_file(state.data_dir, &1))
+      |> Enum.each(&Media.delete_media(state.data_dir, &1))
 
       {:reply, :ok, state}
     else
@@ -289,6 +314,7 @@ defmodule Studio.ThreadStore do
           "negative_prompt" => to_string(attrs["negative_prompt"] || ""),
           "input_image" => blank_to_nil(attrs["input_image"]),
           "parent_image" => blank_to_nil(attrs["parent_image"]),
+          "ref_source" => normalize_ref_source(attrs["ref_source"]),
           "preset" => blank_to_nil(attrs["preset"]),
           "params" => params,
           "created_at" => now
@@ -395,43 +421,6 @@ defmodule Studio.ThreadStore do
     end
   end
 
-  def handle_call({:resolve_reference, thread_id, opts}, _from, state) do
-    opts = opts || %{}
-    detach = Map.get(opts, :detach) || Map.get(opts, "detach") || false
-    mode = (Map.get(opts, :mode) || Map.get(opts, "mode") || "both") |> to_string()
-    input_image = blank_to_nil(Map.get(opts, :input_image) || Map.get(opts, "input_image"))
-    branch_image = blank_to_nil(Map.get(opts, :branch_image) || Map.get(opts, "branch_image"))
-
-    result =
-      cond do
-        detach or mode == "t2i" ->
-          {:none, nil}
-
-        is_binary(input_image) ->
-          {:upload, input_image}
-
-        is_binary(branch_image) ->
-          {:branch, branch_image}
-
-        is_binary(thread_id) ->
-          case read_thread(state.data_dir, thread_id) do
-            {:ok, thread} ->
-              case latest_output_image(thread) do
-                nil -> {:none, nil}
-                img -> {:chain, img}
-              end
-
-            _ ->
-              {:none, nil}
-          end
-
-        true ->
-          {:none, nil}
-      end
-
-    {:reply, result, state}
-  end
-
   # Internal helpers
 
   defp reconcile_interrupted(data_dir) do
@@ -530,19 +519,11 @@ defmodule Studio.ThreadStore do
 
   defp referenced_media(_), do: []
 
-  defp delete_media_file(data_dir, rel) do
-    with [prefix, name] when prefix in ["uploads", "outputs"] <- Path.split(rel),
-         false <- name in [".", "..", ""] do
-      abs = Path.join([data_dir, prefix, name])
-      File.rm(abs)
+  defp normalize_ref_source(nil), do: nil
 
-      if prefix == "outputs" and String.ends_with?(name, ".png") do
-        sidecar = Path.join([data_dir, prefix, Path.rootname(name) <> ".json"])
-        File.rm(sidecar)
-      end
-    else
-      _ -> :ok
-    end
+  defp normalize_ref_source(source) do
+    s = source |> to_string() |> String.trim()
+    if s in @valid_ref_sources, do: s, else: nil
   end
 
   defp normalize_params(params) when is_map(params) do

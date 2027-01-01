@@ -26,7 +26,7 @@ defmodule Studio.SdClientTest do
     assert {:ok, %{"ok" => true}} = SdClient.refresh_models(opts)
   end
 
-  test "submits img_gen with structured lora, ref_images, and model_args and no prompt lora tags" do
+  test "submits img_gen with structured lora and ref_images, strips prompt lora tags, and omits model_args" do
     test_pid = self()
 
     plug = fn conn ->

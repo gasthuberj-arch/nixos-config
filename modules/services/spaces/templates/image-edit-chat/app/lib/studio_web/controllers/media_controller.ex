@@ -7,7 +7,7 @@ defmodule StudioWeb.MediaController do
 
   use StudioWeb, :controller
 
-  alias Studio.MediaPath
+  alias Studio.Media
 
   def show(conn, %{"path" => segments}) when is_list(segments) do
     data_dir = Application.fetch_env!(:studio, :data_dir)
@@ -36,6 +36,6 @@ defmodule StudioWeb.MediaController do
   @spec resolve_safe_path(Path.t(), [String.t()]) ::
           {:ok, Path.t()} | {:error, :forbidden | :not_found}
   def resolve_safe_path(data_dir, segments) do
-    MediaPath.resolve_safe_segments(data_dir, segments)
+    Media.resolve_safe_segments(data_dir, segments)
   end
 end

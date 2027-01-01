@@ -1,7 +1,7 @@
 defmodule Studio.DownloaderTest do
   use ExUnit.Case, async: true
 
-  alias Studio.Downloader
+  alias Studio.{Downloader, HfBridge}
 
   setup do
     tmp = Path.join(System.tmp_dir!(), "studio_downloader_#{System.unique_integer([:positive])}")
@@ -23,23 +23,9 @@ defmodule Studio.DownloaderTest do
     }
   end
 
-  test "parses NDJSON progress, passes HF_TOKEN only via env, redacts it, and refreshes sd-server", %{
+  test "processes bridge events, passes token via opts, redacts logs, and refreshes sd-server", %{
     tmp: tmp
   } do
-    env_capture = Path.join(tmp, "env.txt")
-    fake_script = Path.join(tmp, "fake_hf_fetch.py")
-
-    File.write!(fake_script, """
-    import json, os, sys
-    tok = os.environ.get("HF_TOKEN", "")
-    with open(#{inspect(env_capture)}, "w") as f:
-        f.write(tok)
-    print(json.dumps({"event": "resolving", "preset": "test-preset", "slot": "diffusion_model", "repo_id": "org/model", "hint": "model.gguf"}), flush=True)
-    print(f"debug token leak {tok}", flush=True)
-    print(json.dumps({"event": "progress", "slot": "diffusion_model", "repo_id": "org/model", "file": "model.gguf", "bytes": 5242880, "total": 10485760, "rate": 2097152.0}), flush=True)
-    print(json.dumps({"event": "done", "slug": "test-preset", "recipe_path": "/data/sd-models/recipes/test-preset.json", "files": {"diffusion_model": "/data/sd-models/diffusion_models/model.gguf"}}), flush=True)
-    """)
-
     test_pid = self()
     topic = "downloader_test_#{System.unique_integer([:positive])}"
     Phoenix.PubSub.subscribe(Studio.PubSub, topic)
@@ -52,19 +38,47 @@ defmodule Studio.DownloaderTest do
     name = :"downloader_#{System.unique_integer([:positive])}"
     secret_tok = "hf_super_secret_token_xyz"
 
+    bridge_opts = [
+      notify_pid: test_pid,
+      fetch_events: [
+        {:line, "debug token leak #{secret_tok}"},
+        {:event,
+         %{
+           "event" => "progress",
+           "slot" => "diffusion_model",
+           "repo_id" => "org/model",
+           "file" => "model.gguf",
+           "bytes" => 5_242_880,
+           "total" => 10_485_760,
+           "rate" => 2_097_152.0
+         }},
+        {:event,
+         %{
+           "event" => "done",
+           "slug" => "test-preset",
+           "recipe_path" => "/data/sd-models/recipes/test-preset.json",
+           "files" => %{"diffusion_model" => "/data/sd-models/diffusion_models/model.gguf"}
+         }},
+        {:exit, 0}
+      ]
+    ]
+
     start_supervised!(
       {Downloader,
        name: name,
        data_dir: tmp,
        hf_home: Path.join(tmp, "hf"),
-       python_bin: System.find_executable("python3"),
-       script_path: fake_script,
+       hf_bridge: HfBridge.Fake,
+       hf_bridge_opts: bridge_opts,
        sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false],
        topic: topic}
     )
 
     {:ok, ref} =
       Downloader.fetch_preset(name, sample_preset(), token: secret_tok, notify_to: self())
+
+    assert_receive {:fake_hf_bridge, :start_fetch, _, received_opts}, 2000
+    assert Keyword.get(received_opts, :token) == secret_tok
 
     assert_receive {:downloader, :progress, progress}, 2000
     assert progress.percent == 50
@@ -78,38 +92,48 @@ defmodule Studio.DownloaderTest do
 
     assert_receive {:refreshed, "POST", "/sdcpp/v1/models/refresh"}, 2000
 
-    # Token reached Python strictly via env
-    assert File.read!(env_capture) == secret_tok
-
-    # Token never appears in Downloader status or rolling logs
     status = Downloader.status(name)
     refute status.busy
     refute inspect(status) =~ secret_tok
     assert Enum.any?(status.logs, &String.contains?(&1, "[REDACTED]"))
   end
 
-  test "cancels active download cleanly", %{tmp: tmp} do
-    fake_script = Path.join(tmp, "slow_fetch.py")
-
-    File.write!(fake_script, """
-    import json, time
-    print(json.dumps({"event": "progress", "slot": "diffusion_model", "repo_id": "org/model", "file": "model.gguf", "bytes": 100, "total": 1000, "rate": 10.0}), flush=True)
-    time.sleep(30)
-    """)
-
+  test "cancels active download cleanly via HfBridge", %{tmp: tmp} do
+    test_pid = self()
     topic = "downloader_cancel_#{System.unique_integer([:positive])}"
     Phoenix.PubSub.subscribe(Studio.PubSub, topic)
 
     name = :"downloader_cancel_#{System.unique_integer([:positive])}"
+
+    bridge_opts = [
+      notify_pid: test_pid,
+      hold: true,
+      fetch_events: [
+        {:event,
+         %{
+           "event" => "progress",
+           "slot" => "diffusion_model",
+           "repo_id" => "org/model",
+           "file" => "model.gguf",
+           "bytes" => 100,
+           "total" => 1000,
+           "rate" => 10.0
+         }}
+      ]
+    ]
 
     start_supervised!(
       {Downloader,
        name: name,
        data_dir: tmp,
        hf_home: Path.join(tmp, "hf"),
-       python_bin: System.find_executable("python3"),
-       script_path: fake_script,
-       sd_client_opts: [base_url: "http://sd.test:8368", plug: fn c -> Req.Test.json(c, %{}) end, retry: false],
+       hf_bridge: HfBridge.Fake,
+       hf_bridge_opts: bridge_opts,
+       sd_client_opts: [
+         base_url: "http://sd.test:8368",
+         plug: fn c -> Req.Test.json(c, %{}) end,
+         retry: false
+       ],
        topic: topic}
     )
 
@@ -118,50 +142,48 @@ defmodule Studio.DownloaderTest do
     assert Downloader.status(name).busy
 
     assert :ok = Downloader.cancel(name)
+    assert_receive {:fake_hf_bridge, :cancel_fetch, _handle}, 2000
     assert_receive {:downloader, :cancelled, "test-preset"}, 2000
     assert_receive {:downloader_result, ^ref, {:error, :cancelled}}, 2000
     refute Downloader.status(name).busy
   end
 
-  test "reports read-only cache status from hf_fetch.py --status", %{tmp: tmp} do
-    fake_script = Path.join(tmp, "status_fetch.py")
-
-    File.write!(fake_script, """
-    import json, sys
-    assert "--status" in sys.argv
-    print(json.dumps({"event": "cache", "preset": "test-preset", "slot": "diffusion_model", "repo_id": "org/model", "file": "model.gguf", "hit": True, "bytes": 1234, "partial_bytes": 0}), flush=True)
-    print(json.dumps({"event": "done", "presets": [{"slug": "test-preset", "name": "Test Preset", "cached": True}]}), flush=True)
-    """)
-
+  test "delegates read-only cache status check through ModelCatalog and HfBridge", %{tmp: tmp} do
     name = :"downloader_status_#{System.unique_integer([:positive])}"
+
+    bridge_opts = [
+      check_status: fn _presets ->
+        {:ok,
+         %{
+           "test-preset" => %{
+             slug: "test-preset",
+             name: "Test Preset",
+             cached: true,
+             components: [
+               %{slot: "diffusion_model", hit: true, bytes: 1234, partial_bytes: 0}
+             ]
+           }
+         }}
+      end
+    ]
 
     start_supervised!(
       {Downloader,
        name: name,
        data_dir: tmp,
        hf_home: Path.join(tmp, "hf"),
-       python_bin: System.find_executable("python3"),
-       script_path: fake_script}
+       hf_bridge: HfBridge.Fake,
+       hf_bridge_opts: bridge_opts}
     )
 
     assert {:ok, status_map} = Downloader.check_status(name, [sample_preset()])
     assert status_map["test-preset"].cached == true
-    assert [%{slot: "diffusion_model", hit: true, bytes: 1234}] = status_map["test-preset"].components
+
+    assert [%{slot: "diffusion_model", hit: true, bytes: 1234}] =
+             status_map["test-preset"].components
   end
 
-  test "traps exits, syncs recipes via --sync-recipes, and supports non-blocking boot sync", %{tmp: tmp} do
-    fake_script = Path.join(tmp, "sync_fetch.py")
-
-    File.write!(fake_script, """
-    import json, sys
-    assert "--sync-recipes" in sys.argv
-    idx = sys.argv.index("--sync-recipes")
-    presets = json.load(open(sys.argv[idx + 1]))
-    names = [p["name"] for p in presets]
-    assert len(names) >= 1
-    print(json.dumps({"event": "done", "synced": ["my-cached-preset"], "skipped": ["missing-preset"]}), flush=True)
-    """)
-
+  test "traps exits, syncs recipes, and supports non-blocking boot sync", %{tmp: tmp} do
     topic = "downloader_sync_#{System.unique_integer([:positive])}"
     Phoenix.PubSub.subscribe(Studio.PubSub, topic)
     test_pid = self()
@@ -171,6 +193,13 @@ defmodule Studio.DownloaderTest do
       Req.Test.json(conn, %{"ok" => true})
     end
 
+    bridge_opts = [
+      sync_recipes: fn presets ->
+        assert length(presets) >= 1
+        {:ok, %{"synced" => ["my-cached-preset"], "skipped" => ["missing-preset"]}}
+      end
+    ]
+
     name = :"downloader_sync_#{System.unique_integer([:positive])}"
 
     pid =
@@ -179,8 +208,8 @@ defmodule Studio.DownloaderTest do
          name: name,
          data_dir: tmp,
          hf_home: Path.join(tmp, "hf"),
-         python_bin: System.find_executable("python3"),
-         script_path: fake_script,
+         hf_bridge: HfBridge.Fake,
+         hf_bridge_opts: bridge_opts,
          sync_recipes_on_boot: true,
          sd_client_opts: [base_url: "http://sd.test:8368", plug: plug, retry: false],
          topic: topic}
@@ -188,7 +217,8 @@ defmodule Studio.DownloaderTest do
 
     assert {:trap_exit, true} = Process.info(pid, :trap_exit)
 
-    assert_receive {:downloader, :recipes_synced, %{"synced" => ["my-cached-preset"], "skipped" => ["missing-preset"]}},
+    assert_receive {:downloader, :recipes_synced,
+                    %{"synced" => ["my-cached-preset"], "skipped" => ["missing-preset"]}},
                    2000
 
     assert_receive {:boot_refreshed, "/sdcpp/v1/models/refresh"}, 2000

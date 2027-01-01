@@ -9,6 +9,7 @@ config :studio,
   sd_server_port: 8368,
   sd_server_autostart: true,
   sync_recipes_on_boot: true,
+  hf_bridge: Studio.HfBridge.Python,
   scripts_dir: Path.expand("../../scripts", __DIR__)
 
 config :studio, StudioWeb.Endpoint,

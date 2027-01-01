@@ -32,8 +32,9 @@ defmodule Studio.SdClient do
   @doc """
   Submits an image generation job to `POST /sdcpp/v1/img_gen`.
 
-  Always strips any `<lora:...>` prompt tags and sends LoRAs, `ref_images`,
-  and `model_args` through structured JSON fields only.
+  Always strips any `<lora:...>` prompt tags and sends LoRAs and `ref_images`
+  through structured JSON fields only (`extra_model_args` flows through
+  `scripts/hf_fetch.py` into recipe JSON `context.model_args`, not this API).
   """
   @spec submit_img_gen(map(), keyword()) :: {:ok, map()} | {:error, term()}
   def submit_img_gen(params, opts \\ []) when is_map(params) do

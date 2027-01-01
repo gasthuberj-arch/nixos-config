@@ -1,17 +1,16 @@
 defmodule Studio.Downloader do
   @moduledoc """
-  GenServer wrapping `scripts/hf_fetch.py` over an Erlang Port.
+  GenServer managing single-flight model download state, PubSub broadcasts,
+  rolling redacted logs, cancellation, and post-fetch `sd-server` catalog refresh.
 
-  Parses NDJSON progress events, maintains a rolling redacted log buffer,
-  broadcasts download updates over `Phoenix.PubSub`, passes optional HF tokens
-  strictly through the child process environment (never logged/persisted), and
-  refreshes `sd-server`'s model catalog after a successful fetch.
+  Subprocess execution and NDJSON decoding live behind the `Studio.HfBridge`
+  behaviour seam so this module owns only concurrency and lifecycle state.
   """
 
   use GenServer
   require Logger
 
-  alias Studio.{Presets, SdClient}
+  alias Studio.{HfBridge, ModelCatalog, SdClient}
 
   @default_topic "downloader"
   @max_log_lines 200
@@ -26,14 +25,14 @@ defmodule Studio.Downloader do
   def topic, do: @default_topic
 
   @doc """
-  Starts a background `--fetch` for `preset`.
+  Starts a background fetch for `preset`.
 
   Options:
-  - `:token` — optional HF token passed only via `HF_TOKEN` Port env
+  - `:token` — optional HF token passed only to the bridge adapter (never logged/persisted)
   - `:notify_to` — optional PID to receive `{:downloader_result, ref, {:ok, done} | {:error, reason}}`
   """
   @spec fetch_preset(GenServer.server(), map(), keyword()) ::
-          {:ok, reference()} | {:error, :busy}
+          {:ok, reference()} | {:error, :busy} | {:error, term()}
   def fetch_preset(server \\ __MODULE__, preset, opts \\ []) when is_map(preset) do
     GenServer.call(server, {:fetch_preset, preset, opts})
   end
@@ -57,27 +56,25 @@ defmodule Studio.Downloader do
   end
 
   @doc """
-  Read-only cache check invoking `scripts/hf_fetch.py --status`.
-
-  Returns `{:ok, %{slug => %{name: ..., slug: ..., cached: bool, components: [...]}}}`.
+  Read-only cache check delegated to `Studio.ModelCatalog.check_status/2` using
+  this downloader's configured `Studio.HfBridge` adapter and options.
   """
   @spec check_status(GenServer.server(), [map()], keyword()) ::
           {:ok, map()} | {:error, term()}
   def check_status(server \\ __MODULE__, presets, opts \\ []) when is_list(presets) do
     cfg = GenServer.call(server, :config)
-    run_status_cmd(cfg, presets, opts)
+    ModelCatalog.check_status(presets, catalog_opts(cfg, opts))
   end
 
   @doc """
-  Non-destructively symlinks cached weights and writes `sd-server` recipes for
-  `presets` (defaults to `Studio.Presets.list/1`) via `hf_fetch.py --sync-recipes`.
+  Non-destructively syncs cached weights and writes `sd-server` recipes via
+  `Studio.ModelCatalog.sync_recipes/2`.
   """
   @spec sync_recipes(GenServer.server(), [map()] | nil) ::
           {:ok, map()} | {:error, term()}
   def sync_recipes(server \\ __MODULE__, presets \\ nil) do
     cfg = GenServer.call(server, :config)
-    presets = presets || Presets.list(data_dir: cfg.data_dir)
-    run_sync_recipes_cmd(cfg, presets)
+    ModelCatalog.sync_recipes(presets, catalog_opts(cfg, []))
   end
 
   # GenServer callbacks
@@ -87,18 +84,20 @@ defmodule Studio.Downloader do
     Process.flag(:trap_exit, true)
 
     data_dir = Keyword.get(opts, :data_dir) || Application.fetch_env!(:studio, :data_dir)
-    hf_home = Keyword.get(opts, :hf_home) || Application.get_env(:studio, :hf_home, "/cache/huggingface")
+
+    hf_home =
+      Keyword.get(opts, :hf_home) || Application.get_env(:studio, :hf_home, "/cache/huggingface")
+
     sd_model_dir =
       Keyword.get(opts, :sd_model_dir) ||
         Application.get_env(:studio, :sd_model_dir) ||
         Path.join(data_dir, "sd-models")
 
-    scripts_dir =
-      Keyword.get(opts, :scripts_dir) ||
-        Application.get_env(:studio, :scripts_dir, Path.expand("../../scripts", __DIR__))
+    hf_bridge = Keyword.get(opts, :hf_bridge) || HfBridge.default()
 
-    script_path = Keyword.get(opts, :script_path) || Path.join(scripts_dir, "hf_fetch.py")
-    python_bin = Keyword.get(opts, :python_bin) || System.find_executable("python3") || "python3"
+    forwarded_opts =
+      Keyword.take(opts, [:scripts_dir, :script_path, :python_bin])
+      |> Keyword.merge(Keyword.get(opts, :hf_bridge_opts, []))
 
     sync_recipes_on_boot =
       Keyword.get_lazy(opts, :sync_recipes_on_boot, fn ->
@@ -109,21 +108,19 @@ defmodule Studio.Downloader do
       data_dir: data_dir,
       hf_home: hf_home,
       sd_model_dir: sd_model_dir,
-      python_bin: python_bin,
-      script_path: script_path,
+      hf_bridge: hf_bridge,
+      hf_bridge_opts: forwarded_opts,
       sd_client_opts: Keyword.get(opts, :sd_client_opts, []),
       pubsub: Keyword.get(opts, :pubsub, Studio.PubSub),
       topic: Keyword.get(opts, :topic, @default_topic),
-      os_port: nil,
+      active_handle: nil,
       active_ref: nil,
       active_slug: nil,
-      active_tmp: nil,
       notify_to: nil,
       redaction_token: nil,
       progress: nil,
       last_done: nil,
       last_error: nil,
-      line_buf: "",
       log_lines: []
     }
 
@@ -136,17 +133,17 @@ defmodule Studio.Downloader do
 
   @impl true
   def handle_call(:config, _from, state) do
-    cfg = Map.take(state, [:data_dir, :hf_home, :sd_model_dir, :python_bin, :script_path])
+    cfg = Map.take(state, [:data_dir, :hf_home, :sd_model_dir, :hf_bridge, :hf_bridge_opts])
     {:reply, cfg, state}
   end
 
   def handle_call(:busy?, _from, state) do
-    {:reply, is_port(state.os_port), state}
+    {:reply, not is_nil(state.active_handle), state}
   end
 
   def handle_call(:status, _from, state) do
     snapshot = %{
-      busy: is_port(state.os_port),
+      busy: not is_nil(state.active_handle),
       active_preset: state.active_slug,
       progress: state.progress,
       last_error: state.last_error,
@@ -156,67 +153,45 @@ defmodule Studio.Downloader do
     {:reply, snapshot, state}
   end
 
-  def handle_call({:fetch_preset, _preset, _opts}, _from, %{os_port: port} = state)
-      when is_port(port) do
+  def handle_call({:fetch_preset, _preset, _opts}, _from, %{active_handle: handle} = state)
+      when not is_nil(handle) do
     {:reply, {:error, :busy}, state}
   end
 
   def handle_call({:fetch_preset, preset, opts}, _from, state) do
-    slug = Presets.slug(preset)
-    token = normalize_token(Keyword.get(opts, :token))
+    slug = ModelCatalog.slug(preset)
+    token = HfBridge.normalize_token(Keyword.get(opts, :token))
     notify_to = Keyword.get(opts, :notify_to)
     ref = make_ref()
 
-    tmp_file = write_temp_json!(state.data_dir, "fetch_#{slug}", preset)
-
-    env =
-      [
-        {~c"DATA_DIR", to_charlist(state.data_dir)},
-        {~c"HF_HOME", to_charlist(state.hf_home)},
-        {~c"HF_XET_HIGH_PERFORMANCE", ~c"1"},
-        {~c"SD_MODEL_DIR", to_charlist(state.sd_model_dir)}
-      ] ++ if(token, do: [{~c"HF_TOKEN", to_charlist(token)}], else: [])
-
-    args = [
-      state.script_path,
-      "--fetch",
-      tmp_file,
-      "--data-dir",
-      state.data_dir,
-      "--hf-home",
-      state.hf_home,
-      "--model-dir",
-      state.sd_model_dir
-    ]
-
-    port =
-      Port.open({:spawn_executable, state.python_bin}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        {:args, args},
-        {:env, env}
-      ])
-
-    new_state = %{
+    bridge_opts =
       state
-      | os_port: port,
-        active_ref: ref,
-        active_slug: slug,
-        active_tmp: tmp_file,
-        notify_to: notify_to,
-        redaction_token: token,
-        progress: %{preset: slug, percent: 0, bytes: 0, total: 0, rate: 0.0, rate_mbps: 0.0},
-        last_done: nil,
-        last_error: nil,
-        line_buf: ""
-    }
+      |> bridge_call_opts()
+      |> then(fn base -> if token, do: Keyword.put(base, :token, token), else: base end)
 
-    broadcast(new_state, {:downloader, :started, slug})
-    {:reply, {:ok, ref}, new_state}
+    case state.hf_bridge.start_fetch(preset, self(), bridge_opts) do
+      {:ok, handle} ->
+        new_state = %{
+          state
+          | active_handle: handle,
+            active_ref: ref,
+            active_slug: slug,
+            notify_to: notify_to,
+            redaction_token: token,
+            progress: %{preset: slug, percent: 0, bytes: 0, total: 0, rate: 0.0, rate_mbps: 0.0},
+            last_done: nil,
+            last_error: nil
+        }
+
+        broadcast(new_state, {:downloader, :started, slug})
+        {:reply, {:ok, ref}, new_state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
-  def handle_call(:cancel, _from, %{os_port: nil} = state) do
+  def handle_call(:cancel, _from, %{active_handle: nil} = state) do
     {:reply, {:error, :idle}, state}
   end
 
@@ -224,34 +199,33 @@ defmodule Studio.Downloader do
     slug = state.active_slug
     ref = state.active_ref
     notify_to = state.notify_to
-    tmp = state.active_tmp
+    handle = state.active_handle
 
-    safe_close_port(state.os_port)
-    if tmp, do: File.rm(tmp)
+    :ok = state.hf_bridge.cancel_fetch(handle)
 
     new_state = clear_active(state)
     broadcast(new_state, {:downloader, :cancelled, slug})
-    if is_pid(notify_to) and is_reference(ref), do: send(notify_to, {:downloader_result, ref, {:error, :cancelled}})
+
+    if is_pid(notify_to) and is_reference(ref),
+      do: send(notify_to, {:downloader_result, ref, {:error, :cancelled}})
 
     {:reply, :ok, new_state}
   end
 
   @impl true
-  def handle_info({port, {:data, chunk}}, %{os_port: port} = state) do
-    {lines, rest} = split_lines(state.line_buf <> chunk)
-    new_state = Enum.reduce(lines, %{state | line_buf: rest}, &process_line/2)
-    {:noreply, new_state}
+  def handle_info({:hf_bridge, handle, {:line, raw_line}}, %{active_handle: handle} = state) do
+    line = HfBridge.redact(to_string(raw_line), state.redaction_token)
+    {:noreply, %{state | log_lines: prepend_log(state.log_lines, line)}}
   end
 
-  def handle_info({port, {:exit_status, exit_status}}, %{os_port: port} = state) do
-    state =
-      if state.line_buf != "" do
-        process_line(state.line_buf, %{state | line_buf: ""})
-      else
-        state
-      end
+  def handle_info(
+        {:hf_bridge, handle, {:event, %{"event" => event} = payload}},
+        %{active_handle: handle} = state
+      ) do
+    {:noreply, handle_event(event, payload, state)}
+  end
 
-    if state.active_tmp, do: File.rm(state.active_tmp)
+  def handle_info({:hf_bridge, handle, {:exit, exit_status}}, %{active_handle: handle} = state) do
     slug = state.active_slug
     ref = state.active_ref
     notify_to = state.notify_to
@@ -260,12 +234,18 @@ defmodule Studio.Downloader do
       if exit_status == 0 do
         refresh_sd_server(state.sd_client_opts)
         done = state.last_done || %{"slug" => slug}
-        if is_pid(notify_to) and is_reference(ref), do: send(notify_to, {:downloader_result, ref, {:ok, done}})
+
+        if is_pid(notify_to) and is_reference(ref),
+          do: send(notify_to, {:downloader_result, ref, {:ok, done}})
+
         clear_active(state)
       else
         msg = state.last_error || "hf_fetch.py exited with status #{exit_status}"
         broadcast(state, {:downloader, :error, %{preset: slug, message: msg}})
-        if is_pid(notify_to) and is_reference(ref), do: send(notify_to, {:downloader_result, ref, {:error, msg}})
+
+        if is_pid(notify_to) and is_reference(ref),
+          do: send(notify_to, {:downloader_result, ref, {:error, msg}})
+
         state |> clear_active() |> Map.put(:last_error, msg)
       end
 
@@ -273,17 +253,17 @@ defmodule Studio.Downloader do
   end
 
   def handle_info(:sync_recipes_on_boot, state) do
-    cfg = Map.take(state, [:data_dir, :hf_home, :sd_model_dir, :python_bin, :script_path])
+    cfg = Map.take(state, [:data_dir, :hf_home, :sd_model_dir, :hf_bridge, :hf_bridge_opts])
     sd_client_opts = state.sd_client_opts
     pubsub = state.pubsub
     topic = state.topic
 
     Task.start(fn ->
-      presets = Presets.list(data_dir: cfg.data_dir)
-
-      case run_sync_recipes_cmd(cfg, presets) do
+      case ModelCatalog.sync_recipes(nil, catalog_opts(cfg, [])) do
         {:ok, %{"synced" => synced} = summary} ->
-          Logger.info("Startup recipe sync complete: #{length(synced)} synced, #{length(summary["skipped"] || [])} skipped")
+          Logger.info(
+            "Startup recipe sync complete: #{length(synced)} synced, #{length(summary["skipped"] || [])} skipped"
+          )
 
           if synced != [] do
             refresh_sd_server(sd_client_opts)
@@ -302,27 +282,14 @@ defmodule Studio.Downloader do
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, state) do
-    if is_port(state.os_port), do: safe_close_port(state.os_port)
-    if state.active_tmp, do: File.rm(state.active_tmp)
+  def terminate(_reason, %{active_handle: handle, hf_bridge: bridge}) when not is_nil(handle) do
+    bridge.cancel_fetch(handle)
     :ok
   end
 
+  def terminate(_reason, _state), do: :ok
+
   # Internal helpers
-
-  defp process_line(raw_line, state) do
-    line = redact(raw_line, state.redaction_token)
-    logs = prepend_log(state.log_lines, line)
-    state = %{state | log_lines: logs}
-
-    case Jason.decode(line) do
-      {:ok, %{"event" => event} = payload} ->
-        handle_event(event, payload, state)
-
-      _ ->
-        state
-    end
-  end
 
   defp handle_event("progress", payload, state) do
     bytes = payload["bytes"] || 0
@@ -362,7 +329,7 @@ defmodule Studio.Downloader do
   end
 
   defp handle_event("error", payload, state) do
-    msg = redact(to_string(payload["message"] || "download error"), state.redaction_token)
+    msg = HfBridge.redact(to_string(payload["message"] || "download error"), state.redaction_token)
     %{state | last_error: msg}
   end
 
@@ -371,126 +338,24 @@ defmodule Studio.Downloader do
     state
   end
 
-  defp run_status_cmd(cfg, presets, opts) do
-    token = normalize_token(Keyword.get(opts, :token))
-    tmp_file = write_temp_json!(cfg.data_dir, "status", presets)
-
-    env =
-      [
-        {"DATA_DIR", cfg.data_dir},
-        {"HF_HOME", cfg.hf_home}
-      ] ++ if(token, do: [{"HF_TOKEN", token}], else: [])
-
-    args = [cfg.script_path, "--status", tmp_file, "--data-dir", cfg.data_dir, "--hf-home", cfg.hf_home]
-
-    try do
-      case System.cmd(cfg.python_bin, args, env: env, stderr_to_stdout: true) do
-        {output, 0} ->
-          {:ok, parse_status_output(output, presets)}
-
-        {output, code} ->
-          {:error, {:status_failed, code, redact(String.trim(output), token)}}
-      end
-    after
-      File.rm(tmp_file)
-    end
-  end
-
-  defp run_sync_recipes_cmd(cfg, presets) do
-    tmp_file = write_temp_json!(cfg.data_dir, "sync_recipes", presets)
-
-    env = [
-      {"DATA_DIR", cfg.data_dir},
-      {"HF_HOME", cfg.hf_home},
-      {"SD_MODEL_DIR", cfg.sd_model_dir}
+  defp catalog_opts(cfg, extra_opts) do
+    base = [
+      hf_bridge: cfg.hf_bridge,
+      hf_bridge_opts: cfg.hf_bridge_opts,
+      data_dir: cfg.data_dir,
+      hf_home: cfg.hf_home,
+      sd_model_dir: cfg.sd_model_dir
     ]
 
-    args = [
-      cfg.script_path,
-      "--sync-recipes",
-      tmp_file,
-      "--data-dir",
-      cfg.data_dir,
-      "--hf-home",
-      cfg.hf_home,
-      "--model-dir",
-      cfg.sd_model_dir
-    ]
-
-    try do
-      case System.cmd(cfg.python_bin, args, env: env, stderr_to_stdout: true) do
-        {output, 0} ->
-          {:ok, parse_sync_recipes_output(output)}
-
-        {output, code} ->
-          {:error, {:sync_recipes_failed, code, String.trim(output)}}
-      end
-    after
-      File.rm(tmp_file)
-    end
+    Keyword.merge(base, extra_opts)
   end
 
-  defp parse_sync_recipes_output(output) do
-    output
-    |> String.split("\n", trim: true)
-    |> Enum.reduce(%{"synced" => [], "skipped" => []}, fn line, acc ->
-      case Jason.decode(line) do
-        {:ok, %{"event" => "done"} = ev} ->
-          %{
-            "synced" => ev["synced"] || [],
-            "skipped" => ev["skipped"] || []
-          }
-
-        _ ->
-          acc
-      end
-    end)
-  end
-
-  defp parse_status_output(output, presets) do
-    initial =
-      Map.new(presets, fn preset ->
-        slug = Presets.slug(preset)
-        {slug, %{slug: slug, name: preset["name"] || slug, cached: false, components: []}}
-      end)
-
-    output
-    |> String.split("\n", trim: true)
-    |> Enum.reduce(initial, fn line, acc ->
-      case Jason.decode(line) do
-        {:ok, %{"event" => "cache", "preset" => slug} = ev} ->
-          comp = %{
-            slot: ev["slot"],
-            repo_id: ev["repo_id"],
-            file: ev["file"],
-            hit: ev["hit"] == true,
-            bytes: ev["bytes"] || 0,
-            partial_bytes: ev["partial_bytes"] || 0
-          }
-
-          Map.update(
-            acc,
-            slug,
-            %{slug: slug, name: slug, cached: false, components: [comp]},
-            fn entry -> %{entry | components: entry.components ++ [comp]} end
-          )
-
-        {:ok, %{"event" => "done", "presets" => summaries}} when is_list(summaries) ->
-          Enum.reduce(summaries, acc, fn item, inner ->
-            slug = item["slug"]
-
-            Map.update(
-              inner,
-              slug,
-              %{slug: slug, name: item["name"] || slug, cached: item["cached"] == true, components: []},
-              fn entry -> %{entry | name: item["name"] || entry.name, cached: item["cached"] == true} end
-            )
-          end)
-
-        _ ->
-          acc
-      end
-    end)
+  defp bridge_call_opts(state) do
+    Keyword.merge(state.hf_bridge_opts,
+      data_dir: state.data_dir,
+      hf_home: state.hf_home,
+      sd_model_dir: state.sd_model_dir
+    )
   end
 
   defp refresh_sd_server(sd_client_opts) do
@@ -503,62 +368,16 @@ defmodule Studio.Downloader do
   defp clear_active(state) do
     %{
       state
-      | os_port: nil,
+      | active_handle: nil,
         active_ref: nil,
         active_slug: nil,
-        active_tmp: nil,
         notify_to: nil,
         redaction_token: nil,
-        progress: nil,
-        line_buf: ""
+        progress: nil
     }
-  end
-
-  defp write_temp_json!(data_dir, prefix, payload) do
-    tmp_dir = Path.join(data_dir, "tmp")
-    File.mkdir_p!(tmp_dir)
-    rand = Base.url_encode64(:crypto.strong_rand_bytes(8), padding: false)
-    path = Path.join(tmp_dir, ".#{prefix}_#{rand}.json")
-    File.write!(path, Jason.encode!(payload))
-    path
-  end
-
-  defp redact(text, token) when is_binary(token) and byte_size(token) >= 4 do
-    String.replace(text, token, "[REDACTED]")
-  end
-
-  defp redact(text, _token), do: text
-
-  defp normalize_token(nil), do: nil
-
-  defp normalize_token(token) when is_binary(token) do
-    trimmed = String.trim(token)
-    if trimmed == "", do: nil, else: trimmed
-  end
-
-  defp normalize_token(_), do: nil
-
-  defp split_lines(buffer) do
-    parts = String.split(buffer, "\n")
-    {complete, [rest]} = Enum.split(parts, length(parts) - 1)
-    {Enum.map(complete, &String.trim_trailing(&1, "\r")), rest}
   end
 
   defp prepend_log(logs, line), do: Enum.take([line | logs], @max_log_lines)
 
   defp broadcast(state, event), do: Phoenix.PubSub.broadcast(state.pubsub, state.topic, event)
-
-  defp safe_close_port(port) do
-    case Port.info(port, :os_pid) do
-      {:os_pid, os_pid} ->
-        System.cmd("kill", ["-TERM", to_string(os_pid)], stderr_to_stdout: true)
-
-      _ ->
-        :ok
-    end
-
-    Port.close(port)
-  rescue
-    _ -> :ok
-  end
 end

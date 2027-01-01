@@ -1,10 +1,14 @@
-defmodule Studio.Presets do
+defmodule Studio.ModelCatalog do
   @moduledoc """
-  Built-in model presets, custom `/data/presets.json` merging/validation,
-  and `/data/ui_state.json` last-used preset persistence.
+  Deep module owning model preset catalog CRUD, validation, last-used preset
+  persistence, recipe path/readiness checks, LoRA/weight filename sanitization,
+  and cache-status / recipe-sync delegation through the `Studio.HfBridge` seam.
+
+  Component slot layout (`COMPONENTS`) lives exclusively in `scripts/hf_fetch.py`
+  to avoid duplicating the 7-slot table in Elixir.
   """
 
-  alias Studio.AtomicFile
+  alias Studio.{AtomicFile, HfBridge}
 
   @valid_modes ~w(edit t2i both)
 
@@ -229,7 +233,43 @@ defmodule Studio.Presets do
     if cleaned == "", do: "preset", else: cleaned
   end
 
-  @doc "Lists built-in presets merged with valid custom presets from `/data/presets.json`."
+  @doc "Returns a filesystem- and API-safe basename matching `scripts/hf_fetch.py:sanitize_filename`."
+  @spec sanitize_filename(String.t()) :: String.t()
+  def sanitize_filename(filename) when is_binary(filename) do
+    filename
+    |> Path.basename()
+    |> String.replace(~r/[^A-Za-z0-9._-]+/, "_")
+    |> String.replace(~r/^[_.]+|[_.]+$/, "")
+    |> case do
+      "" -> "model"
+      clean -> clean
+    end
+  end
+
+  @doc "Returns the sanitized LoRA basename for a preset or raw filename, or `nil` when unset."
+  @spec lora_path(map() | String.t() | nil) :: String.t() | nil
+  def lora_path(%{} = preset), do: lora_path(preset["lora_file"])
+
+  def lora_path(filename) when is_binary(filename) do
+    trimmed = String.trim(filename)
+    if trimmed == "", do: nil, else: sanitize_filename(trimmed)
+  end
+
+  def lora_path(_), do: nil
+
+  @doc "Returns the `sd-server` recipe JSON path for a preset or slug."
+  @spec recipe_path(Path.t(), map() | String.t()) :: Path.t()
+  def recipe_path(sd_model_dir, preset_or_slug) do
+    Path.join([sd_model_dir, "recipes", "#{slug(preset_or_slug)}.json"])
+  end
+
+  @doc "Returns true when the `sd-server` recipe JSON exists on disk."
+  @spec recipe_ready?(Path.t(), map() | String.t()) :: boolean()
+  def recipe_ready?(sd_model_dir, preset_or_slug) do
+    File.regular?(recipe_path(sd_model_dir, preset_or_slug))
+  end
+
+  @doc "Lists built-in presets merged with valid custom presets from `<data_dir>/presets.json`."
   @spec list(keyword()) :: [map()]
   def list(opts \\ []) do
     data_dir = data_dir(opts)
@@ -243,7 +283,7 @@ defmodule Studio.Presets do
     Enum.find(list(opts), fn preset -> preset["name"] == name end)
   end
 
-  @doc "Validates and atomically saves a custom preset to `/data/presets.json`."
+  @doc "Validates and atomically saves a custom preset to `<data_dir>/presets.json`."
   @spec save_custom(map(), keyword()) :: {:ok, map()} | {:error, String.t()}
   def save_custom(attrs, opts \\ []) when is_map(attrs) do
     data_dir = data_dir(opts)
@@ -262,7 +302,7 @@ defmodule Studio.Presets do
     end
   end
 
-  @doc "Returns the last-used preset name from `/data/ui_state.json`, defaulting to #1."
+  @doc "Returns the last-used preset name from `<data_dir>/ui_state.json`, defaulting to #1."
   @spec last_preset(keyword()) :: String.t()
   def last_preset(opts \\ []) do
     data_dir = data_dir(opts)
@@ -277,7 +317,7 @@ defmodule Studio.Presets do
     end
   end
 
-  @doc "Atomically persists the last-used preset name in `/data/ui_state.json`."
+  @doc "Atomically persists the last-used preset name in `<data_dir>/ui_state.json`."
   @spec put_last_preset(String.t(), keyword()) :: {:ok, String.t()} | {:error, :unknown_preset}
   def put_last_preset(name, opts \\ []) when is_binary(name) do
     data_dir = data_dir(opts)
@@ -313,30 +353,27 @@ defmodule Studio.Presets do
     }
   end
 
-  @doc "Returns the required and optional HF component repos/hints for a preset."
-  @spec components(map()) :: [map()]
-  def components(preset) when is_map(preset) do
-    specs = [
-      {"model", "diffusion_model", "diffusion_models", true},
-      {"vae", "vae", "vae", true},
-      {"clip_l", "clip_l", "text_encoders", true},
-      {"t5xxl", "t5xxl", "text_encoders", true},
-      {"llm", "llm", "text_encoders", true},
-      {"llm_vision", "llm_vision", "text_encoders", true},
-      {"lora", "lora", "loras", false}
-    ]
+  @doc """
+  Checks read-only Hugging Face cache status for `presets` via `Studio.HfBridge`.
+  """
+  @spec check_status([map()], keyword()) :: {:ok, map()} | {:error, term()}
+  def check_status(presets, opts \\ []) when is_list(presets) do
+    adapter = Keyword.get(opts, :hf_bridge) || HfBridge.default()
+    bridge_opts = merge_bridge_opts(opts)
+    adapter.check_status(presets, bridge_opts)
+  end
 
-    for {prefix, slot, subdir, required} <- specs,
-        repo = String.trim(to_string(preset["#{prefix}_repo"] || "")),
-        repo != "" do
-      %{
-        slot: slot,
-        subdir: subdir,
-        required: required,
-        repo_id: repo,
-        hint: String.trim(to_string(preset["#{prefix}_file"] || ""))
-      }
-    end
+  @doc """
+  Non-destructively symlinks cached weights and writes `sd-server` recipes for
+  `presets` (defaults to `list/1`) via `Studio.HfBridge`.
+  """
+  @spec sync_recipes([map()] | nil, keyword()) :: {:ok, map()} | {:error, term()}
+  def sync_recipes(presets \\ nil, opts \\ []) do
+    adapter = Keyword.get(opts, :hf_bridge) || HfBridge.default()
+    bridge_opts = merge_bridge_opts(opts)
+    data_dir = Keyword.get(bridge_opts, :data_dir) || Application.fetch_env!(:studio, :data_dir)
+    resolved_presets = presets || list(data_dir: data_dir)
+    adapter.sync_recipes(resolved_presets, bridge_opts)
   end
 
   @doc "Validates and normalizes a custom preset map."
@@ -383,6 +420,16 @@ defmodule Studio.Presets do
           {:ok, preset}
         end
     end
+  end
+
+  defp merge_bridge_opts(opts) do
+    base = Keyword.get(opts, :hf_bridge_opts, [])
+
+    extra =
+      opts
+      |> Keyword.drop([:hf_bridge, :hf_bridge_opts])
+
+    Keyword.merge(base, extra)
   end
 
   defp load_custom(data_dir) do

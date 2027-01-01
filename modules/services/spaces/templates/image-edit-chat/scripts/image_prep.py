@@ -80,10 +80,40 @@ def prepare_image(src: Path, dst: Path) -> dict[str, int]:
     }
 
 
+def probe_image(path: Path) -> dict[str, int]:
+    """Read EXIF-transposed dimensions and suggested clamped dimensions."""
+    with Image.open(path) as opened:
+        transposed = ImageOps.exif_transpose(opened)
+        width, height = transposed.size
+        suggested_width, suggested_height = suggest_dimensions(width, height)
+
+    return {
+        "width": width,
+        "height": height,
+        "suggested_width": suggested_width,
+        "suggested_height": suggested_height,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if len(args) == 2 and args[0] == "--probe":
+        src = Path(args[1])
+        if not src.is_file():
+            print(f"error: source file not found: {src}", file=sys.stderr)
+            return 1
+
+        try:
+            info = probe_image(src)
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+        print(json.dumps(info))
+        return 0
+
     if len(args) != 2:
-        print("usage: image_prep.py SRC DST", file=sys.stderr)
+        print("usage: image_prep.py SRC DST | --probe PATH", file=sys.stderr)
         return 2
 
     src = Path(args[0])
